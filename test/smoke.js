@@ -292,6 +292,51 @@ async function upload(token, filename) {
   r = await req('/api/users/ali', { method: 'PATCH', body: JSON.stringify({ aiApiKey: 'sk-test-123' }) }, aliTok);
   check('v3.1 AI key accepted but never returned by API', r.ok && !JSON.stringify(r.data).includes('sk-test-123'), JSON.stringify(r.data));
 
+  // --- v3.2: real AI (Gemini, server-side only) — no key configured locally ---
+  const FAKE_KEY = 'FAKE-GEMINI-TEST-KEY-000';
+  r = await req('/api/ai/status', {}, aliTok);
+  check('v3.2 any user sees AI status (masked: configured only, no key)',
+    r.ok && r.data.configured === false && r.data.model === 'gemini-2.0-flash' && !('key' in r.data) && !JSON.stringify(r.data).includes(FAKE_KEY),
+    JSON.stringify(r.data));
+  r = await req('/api/admin/ai/status', {}, aliTok);
+  check('v3.2 non-admin cannot read admin AI status (403)', r.status === 403);
+  r = await req('/api/admin/ai/status', {}, adminTok);
+  check('v3.2 admin AI status: not configured with no key', r.ok && r.data.configured === false && r.data.source === 'none', JSON.stringify(r.data));
+  r = await req('/api/admin/ai/key', { method: 'POST', body: JSON.stringify({ geminiApiKey: FAKE_KEY }) }, aliTok);
+  check('v3.2 non-admin cannot save AI key (403)', r.status === 403);
+  r = await req('/api/admin/ai/test', { method: 'POST', body: '{}' }, adminTok);
+  check('v3.2 AI test with no key -> 400 ok:false (no Gemini call made)', r.status === 400 && r.data.ok === false, JSON.stringify(r.data));
+  r = await req('/api/admin/ai/test', { method: 'POST', body: '{}' }, aliTok);
+  check('v3.2 non-admin cannot test AI key (403)', r.status === 403);
+  // Store a FAKE key, verify it is never returned anywhere, then clear it
+  // BEFORE any AI message — so no real Gemini call is ever made with it.
+  r = await req('/api/admin/ai/key', { method: 'POST', body: JSON.stringify({ geminiApiKey: FAKE_KEY }) }, adminTok);
+  check('v3.2 admin saves AI key (masked response, key not echoed)', r.ok && r.data.configured === true && !JSON.stringify(r.data).includes(FAKE_KEY), JSON.stringify(r.data));
+  r = await req('/api/admin/ai/status', {}, adminTok);
+  check('v3.2 AI status shows configured (source=settings), key never in body',
+    r.ok && r.data.configured === true && r.data.source === 'settings' && !JSON.stringify(r.data).includes(FAKE_KEY), JSON.stringify(r.data));
+  r = await req('/api/admin/settings', {}, adminTok);
+  check('v3.2 admin settings shows geminiConfigured, key never in body',
+    r.ok && r.data.settings.geminiConfigured === true && !JSON.stringify(r.data).includes(FAKE_KEY), JSON.stringify(r.data));
+  r = await req('/api/auth/me', {}, aliTok);
+  check('v3.2 /me never contains the AI key', r.ok && !JSON.stringify(r.data).includes(FAKE_KEY));
+  const clientJs = await (await fetch(BASE + '/app.js')).text();
+  check('v3.2 client bundle contains no Gemini endpoint, no key env name, no key',
+    !clientJs.includes('generativelanguage') && !clientJs.includes('GEMINI_API_KEY') && !clientJs.includes(FAKE_KEY));
+  const clientHtml = await (await fetch(BASE + '/')).text();
+  check('v3.2 client HTML contains no Gemini endpoint or key',
+    !clientHtml.includes('generativelanguage') && !clientHtml.includes('GEMINI_API_KEY'));
+  r = await req('/api/admin/ai/key', { method: 'POST', body: JSON.stringify({ geminiApiKey: '' }) }, adminTok);
+  check('v3.2 admin clears AI key (empty string)', r.ok && r.data.configured === false, JSON.stringify(r.data));
+  r = await req('/api/admin/ai/status', {}, adminTok);
+  check('v3.2 AI status back to not configured after clear', r.ok && r.data.configured === false);
+  r = await req('/api/messages', { method: 'POST', body: JSON.stringify({ to: 'a4chand-ai', type: 'text', text: 'Salam AI, no key test' }) }, aliTok);
+  await new Promise((res) => setTimeout(res, 200));
+  r = await req('/api/messages/a4chand-ai%7Cali', {}, aliTok);
+  const aiFallback = (r.data.messages || []).find((m) => m.from === 'a4chand-ai' && /no key test/.test(m.text) === false && /A4CHAND AI/.test(m.text));
+  check('v3.2 AI falls back to built-in replies with no key (no Gemini call)',
+    !!aiFallback, JSON.stringify((r.data.messages || []).slice(-2).map((m) => m.text.slice(0, 60))));
+
   console.log(`\n== ${pass} passed, ${fail} failed ==`);
   process.exit(fail ? 1 : 0);
 })().catch((e) => { console.error('SMOKE CRASH:', e); process.exit(2); });

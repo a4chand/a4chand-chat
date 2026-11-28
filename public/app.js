@@ -32,6 +32,8 @@ function persistSet(key, set) { try { localStorage.setItem(key, JSON.stringify([
 function isFav(chatId) { return favChats.has(chatId); }
 function isMuted(chatId) { return mutedChats.has(chatId); }
 let lastUnread = 0;
+let aiVoiceOn = false, aiRecognition = null, aiSpeaking = false; // voice call with A4CHAND AI (browser speech only)
+let aiStatusCache = null; // { configured, model } from /api/ai/status — masked boolean only, never a key
 
 /* ================= sounds (WebAudio, built-in, no files) ================= */
 let audioCtx = null;
@@ -265,6 +267,7 @@ async function enterApp(user) {
   if (me.role === 'admin') { const ma = $('menu-admin'); if (ma) ma.classList.remove('hidden'); }
   registerPush();
   api('/api/notifications/unread').then((d) => { lastUnread = d.unread || 0; }).catch(() => {});
+  loadAiStatus(); // masked AI status only (configured yes/no) — no key ever reaches the client
   connectSocket();
   updateComposerButtons();
   await loadAll();
@@ -387,6 +390,8 @@ function updatePresenceUI(username) {
   loadChats();
 }
 function onIncomingMessage(m) {
+  // Voice call with A4CHAND AI: speak the AI's text reply back out loud.
+  if (m.from === 'a4chand-ai' && m.type === 'text') speakAi(m.text);
   const isActive = activeChat && activeChat.chatId === m.chatId;
   if (isActive) {
     activeMessages.push(m);
@@ -448,6 +453,7 @@ function setChatFilter(f) {
   playSound('tap');
 }
 function closeChat() {
+  if (aiVoiceOn) stopAiVoice();
   exitSelection();
   activeChat = null;
   renderAiChips();
@@ -607,6 +613,8 @@ async function openChatById(chatId) {
   } catch (e) { toast('❌ ' + e.message); }
 }
 function openChat(chat) {
+  // Leaving the AI chat ends an AI voice call (normal user calls are untouched).
+  if (aiVoiceOn && !(chat.kind === 'dm' && chat.peer === 'a4chand-ai')) stopAiVoice();
   activeChat = chat;
   document.body.classList.add('chat-open');
   $('empty-state').classList.add('hidden');
@@ -634,6 +642,10 @@ function renderChatHeader() {
     const muteBtn = $('chat-menu-mute');
     if (muteBtn) muteBtn.textContent = isMuted(activeChat.chatId) ? '🔔 Unmute notifications' : '🔕 Mute notifications';
   }
+  // 🎙️ Call AI button only in the A4CHAND AI chat (normal calls use the phone/video icons).
+  const aiBtn = $('ai-call-btn');
+  if (aiBtn) aiBtn.classList.toggle('hidden', !(activeChat.kind === 'dm' && activeChat.peer === 'a4chand-ai'));
+  updateAiCallBtn();
 }
 async function loadMessages() {
   if (!activeChat) return;
@@ -1291,6 +1303,8 @@ const AI_CHIPS = [
   ['✍️ Draft a reply', 'draft a reply: '],
   ['🎂 Birthday wish', 'write a birthday wish'],
   ['🙏 Sorry message', 'write a sorry message'],
+  ['🎬 Video edit plan', 'Plan a video edit for my clip: '],
+  ['#️⃣ Caption + hashtags', 'Write a caption and hashtags for my video: '],
   ['💡 Bio ideas', 'bio ideas'],
   ['😄 Tell a joke', 'tell me a joke'],
   ['❓ What can you do?', 'help'],
@@ -1300,13 +1314,98 @@ function renderAiChips() {
   if (!el) return;
   const isAi = activeChat && activeChat.kind === 'dm' && activeChat.peer === 'a4chand-ai';
   el.classList.toggle('hidden', !isAi);
-  if (isAi) el.innerHTML = AI_CHIPS.map(([label, prompt]) => `<button class="ai-chip" onclick="sendAiPrompt('${prompt.replace(/'/g, '')}')">${label}</button>`).join('');
+  if (isAi) {
+    const hint = aiStatusCache
+      ? `<span class="ai-status-hint">${aiStatusCache.configured ? '✨ Real AI on (Gemini)' : 'Built-in replies — admin can connect Gemini'}</span>`
+      : '';
+    el.innerHTML = hint + AI_CHIPS.map(([label, prompt]) => `<button class="ai-chip" onclick="sendAiPrompt('${prompt.replace(/'/g, '')}')">${label}</button>`).join('');
+  }
 }
 async function sendAiPrompt(prompt) {
   if (!activeChat) return;
   $('msg-input').value = prompt;
   updateComposerButtons();
   await sendText();
+}
+
+/* ================= voice call with A4CHAND AI (browser speech only) =================
+ * No server voice pipeline, no extra keys: the browser's SpeechRecognition
+ * turns your voice into a normal text message to A4CHAND AI, and
+ * speechSynthesis reads the AI's text reply back out loud. Normal
+ * user-to-user voice/video calls (startCall) are completely untouched. */
+function aiSpeechSupported() { return ('SpeechRecognition' in window) || ('webkitSpeechRecognition' in window); }
+function updateAiCallBtn() {
+  const b = $('ai-call-btn');
+  if (!b) return;
+  b.textContent = aiVoiceOn ? '🔴' : '🎙️';
+  b.title = aiVoiceOn ? 'End AI voice call' : 'Talk to A4CHAND AI (voice)';
+}
+function callAi() {
+  if (!activeChat || activeChat.peer !== 'a4chand-ai') return;
+  if (aiVoiceOn) { stopAiVoice(); return; }
+  if (!aiSpeechSupported()) {
+    toast('🎙️ Voice input needs Chrome (Android / desktop) — type your message to A4CHAND AI instead.');
+    return;
+  }
+  aiVoiceOn = true;
+  playSound('open');
+  toast('🎙️ Talking to A4CHAND AI — speak now, I will send what you say as a message.');
+  updateAiCallBtn();
+  startAiListening();
+}
+function startAiListening() {
+  if (!aiVoiceOn) return;
+  try {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    aiRecognition = new SR();
+    aiRecognition.lang = navigator.language || 'en-US';
+    aiRecognition.interimResults = false;
+    aiRecognition.maxAlternatives = 1;
+    $('typing-ind').textContent = '🎙️ Listening to A4CHAND AI… speak now';
+    $('typing-ind').classList.remove('hidden');
+    aiRecognition.onresult = (e) => {
+      const said = (e.results[0] && e.results[0][0] && e.results[0][0].transcript) || '';
+      if (said.trim()) {
+        $('msg-input').value = said.trim();
+        updateComposerButtons();
+        sendText();
+      }
+    };
+    aiRecognition.onend = () => {
+      $('typing-ind').classList.add('hidden');
+      // Keep listening until the user ends the AI call (unless the AI is speaking back).
+      if (aiVoiceOn && !aiSpeaking) { try { aiRecognition.start(); } catch (err) {} }
+    };
+    aiRecognition.onerror = (e) => {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        toast('🎙️ Microphone blocked — allow mic permission and try again.');
+        stopAiVoice();
+      }
+    };
+    aiRecognition.start();
+  } catch (err) { toast('🎙️ Could not start voice input: ' + err.message); stopAiVoice(); }
+}
+function stopAiVoice() {
+  aiVoiceOn = false; aiSpeaking = false;
+  try { if (aiRecognition) aiRecognition.stop(); } catch (e) {}
+  try { if ('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch (e) {}
+  const ti = $('typing-ind'); if (ti) ti.classList.add('hidden');
+  updateAiCallBtn();
+  toast('🎙️ AI voice call ended');
+}
+function speakAi(text) {
+  if (!aiVoiceOn || !('speechSynthesis' in window)) return;
+  try {
+    const clean = String(text || '').replace(/[*#_`>]/g, '').slice(0, 1000);
+    if (!clean.trim()) return;
+    aiSpeaking = true;
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(clean);
+    u.lang = navigator.language || 'en-US';
+    u.onend = () => { aiSpeaking = false; };
+    u.onerror = () => { aiSpeaking = false; };
+    window.speechSynthesis.speak(u);
+  } catch (e) { aiSpeaking = false; }
 }
 
 /* ================= status (24h) ================= */
@@ -1488,16 +1587,49 @@ async function uploadAvatar(e) {
     playSound('success'); toast('✅ Profile photo updated');
   } catch (err) { toast('❌ ' + err.message); }
 }
+async function loadAiStatus() {
+  try { aiStatusCache = await api('/api/ai/status'); } catch (e) { aiStatusCache = null; }
+  const line = $('ai-status-line');
+  if (line) {
+    line.textContent = aiStatusCache
+      ? (aiStatusCache.configured
+        ? '✅ Real AI is connected (Google Gemini) — A4CHAND AI gives full AI answers.'
+        : 'ℹ️ Built-in replies for now — the admin can connect a free Gemini key in the Admin panel.')
+      : '';
+  }
+  renderAiChips();
+  return aiStatusCache;
+}
+// The shared Gemini key is admin-only and lives on the server. Non-admins
+// see an explanation instead of a key field that does nothing.
 async function saveAiKey() {
   const key = $('ai-key').value.trim();
+  const msg = $('ai-key-msg');
+  if (!me || me.role !== 'admin') {
+    msg.textContent = 'ℹ️ Only the admin can set the shared AI key — ask A4CHAND to add it in the Admin panel.';
+    msg.classList.remove('hidden');
+    return;
+  }
   try {
-    await api('/api/users/' + me.username, { method: 'PATCH', body: JSON.stringify({ aiApiKey: key }) });
-    const msg = $('ai-key-msg');
-    msg.textContent = key ? '✅ AI key saved (stored on the server, never shown again)' : '✅ AI key cleared — built-in AI still works';
+    await api('/api/admin/ai/key', { method: 'POST', body: JSON.stringify({ geminiApiKey: key }) });
+    aiStatusCache = null; await loadAiStatus();
+    msg.textContent = key
+      ? '✅ Gemini key saved on the server (never shown again). Tap “Test key” to check it works.'
+      : '✅ Gemini key removed — built-in AI still works';
     msg.classList.remove('hidden');
     $('ai-key').value = '';
     playSound('success');
   } catch (err) { toast('❌ ' + err.message); }
+}
+async function testAiKey() {
+  const msg = $('ai-key-msg');
+  msg.textContent = '⏳ Testing Gemini…';
+  msg.classList.remove('hidden');
+  try {
+    const d = await api('/api/admin/ai/test', { method: 'POST', body: '{}' });
+    msg.textContent = d.ok ? '✅ Gemini works! Test reply: ' + d.reply : '❌ ' + (d.error || 'Test failed');
+    if (d.ok) playSound('success');
+  } catch (err) { msg.textContent = '❌ ' + err.message; }
 }
 async function saveProfile() {
   try {
@@ -1529,10 +1661,11 @@ async function loadAdmin() {
   const box = $('admin-list');
   box.innerHTML = '<p class="hint">Loading…</p>';
   try {
-    const [pending, all, settings] = await Promise.all([
+    const [pending, all, settings, aiStatus] = await Promise.all([
       api('/api/admin/users?status=pending'),
       api('/api/admin/users'),
       api('/api/admin/settings'),
+      api('/api/admin/ai/status'),
     ]);
     const pend = pending.users || [];
     const users = all.users || [];
@@ -1545,6 +1678,15 @@ async function loadAdmin() {
             <button class="btn-primary small" style="width:auto;margin:0" onclick="approveUser('${esc(u.username)}')">✅ Approve</button>
             <button class="btn-danger small" style="width:auto;margin:0;padding:8px 10px" onclick="rejectUser('${esc(u.username)}')">✖ Reject</button>
           </div>`).join('') : '<p class="hint">No pending accounts. New signups will appear here.</p>'}
+      </div>
+      <div class="admin-section"><h4>✨ A4CHAND AI — Real AI (Google Gemini)</h4>
+        <p class="hint">Status: ${aiStatus.configured ? '✅ Connected — Gemini ' + esc(aiStatus.model) + ' (key source: ' + esc(aiStatus.source) + ')' : '⚪ Not connected — A4CHAND AI uses built-in replies'}</p>
+        <input id="admin-gemini-key" type="password" placeholder="Paste Gemini API key (free from Google AI Studio)" autocomplete="off" style="width:100%;padding:9px;border:1px solid var(--line);border-radius:9px">
+        <div class="row"><button class="btn-primary small" onclick="saveGeminiKey()">Save key</button>
+        <button class="btn-ghost" onclick="testGeminiKey()">Test key</button>
+        <button class="btn-ghost" onclick="clearGeminiKey()">Remove key</button></div>
+        <p class="hint">Free key: Google AI Studio (aistudio.google.com) → Create API key. The key is stored only on the server and never shown to anyone — not even to you after saving. Without a key, the AI keeps working with built-in replies.</p>
+        <div id="admin-ai-msg" class="ok hidden"></div>
       </div>
       <div class="admin-section"><h4>🤖 Auto-reply (sent when anyone messages you)</h4>
         <textarea id="admin-autoreply" rows="3" style="width:100%;padding:9px;border:1px solid var(--line);border-radius:9px">${esc(settings.settings.autoReply || '')}</textarea>
@@ -1591,6 +1733,37 @@ async function removeUser(username) {
   if (!confirm('Permanently remove @' + username + ' and their data?')) return;
   await api('/api/admin/users/' + encodeURIComponent(username), { method: 'DELETE' });
   loadAdmin();
+}
+async function saveGeminiKey() {
+  const key = $('admin-gemini-key').value.trim();
+  const msg = $('admin-ai-msg');
+  try {
+    await api('/api/admin/ai/key', { method: 'POST', body: JSON.stringify({ geminiApiKey: key }) });
+    aiStatusCache = null; await loadAiStatus();
+    msg.textContent = key ? '✅ Gemini key saved on the server (never shown again). Tap “Test key” to check it.' : '✅ Gemini key removed — built-in AI still works';
+    msg.classList.remove('hidden');
+    $('admin-gemini-key').value = '';
+    playSound('success');
+    loadAdmin();
+  } catch (err) { toast('❌ ' + err.message); }
+}
+async function testGeminiKey() {
+  const msg = $('admin-ai-msg');
+  msg.textContent = '⏳ Testing Gemini…';
+  msg.classList.remove('hidden');
+  try {
+    const d = await api('/api/admin/ai/test', { method: 'POST', body: '{}' });
+    msg.textContent = d.ok ? '✅ Gemini works! Test reply: ' + d.reply : '❌ ' + (d.error || 'Test failed');
+    if (d.ok) playSound('success');
+  } catch (err) { msg.textContent = '❌ ' + err.message; }
+}
+async function clearGeminiKey() {
+  try {
+    await api('/api/admin/ai/key', { method: 'POST', body: JSON.stringify({ geminiApiKey: '' }) });
+    aiStatusCache = null; await loadAiStatus();
+    toast('✅ Gemini key removed — built-in AI still works');
+    loadAdmin();
+  } catch (err) { toast('❌ ' + err.message); }
 }
 async function saveAutoReply() {
   const text = $('admin-autoreply').value.trim();

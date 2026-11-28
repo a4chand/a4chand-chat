@@ -130,9 +130,12 @@
           <label class="sound-row"><input type="radio" name="theme-pick" value="dark" onchange="setTheme('dark')"> 🌙 Dark</label>
           <label class="sound-row"><input type="radio" name="theme-pick" value="system" onchange="setTheme('system')"> 🌓 System default (follows your phone)</label>
           <h3>✨ A4CHAND AI</h3>
-          <p class="hint">Built-in AI assistant — message <b>A4CHAND AI</b> from your chat list. It drafts replies, writes messages, and gives bio/status ideas. No key needed for the basic version.</p>
-          <label>AI API key (optional — for full AI later) <input id="ai-key" type="password" placeholder="Paste a key only if you have one — leave empty otherwise" autocomplete="off"></label>
-          <button class="btn-primary small" onclick="saveAiKey()">Save AI key</button>
+          <p class="hint">Built-in AI assistant — message <b>A4CHAND AI</b> from your chat list. It drafts replies, writes messages, plans video edits, and gives bio/status ideas. Tap 🎙️ in the AI chat to talk to it by voice.</p>
+          <p class="hint" id="ai-status-line">Checking AI status…</p>
+          <label>Gemini API key (admin only — one shared key for all users) <input id="ai-key" type="password" placeholder="Admin pastes a free Gemini key here" autocomplete="off"></label>
+          <div class="row"><button class="btn-primary small" onclick="saveAiKey()">Save AI key</button>
+          <button class="btn-ghost" onclick="testAiKey()">Test key</button></div>
+          <p class="hint">Free key: Google AI Studio → Create API key. It is stored only on the server and never shown to anyone. Without a key, A4CHAND AI uses built-in replies.</p>
           <div id="ai-key-msg" class="ok hidden"></div>
           <h3>Notifications</h3>
           <label class="sound-row"><input type="checkbox" id="notif-toggle" checked onchange="setNotifPref(this.checked)"> 🔔 Message notifications (sound + banner)</label>
@@ -164,6 +167,7 @@
             <div id="chat-sub" class="chat-sub">—</div>
           </div>
           <div class="chat-actions">
+            <button class="icon-btn hidden" id="ai-call-btn" title="Talk to A4CHAND AI (voice)" onclick="callAi()" aria-label="Talk to A4CHAND AI">🎙️</button>
             <button class="icon-btn" title="Video call" onclick="startCall('video')" aria-label="Video call"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg></button>
             <button class="icon-btn" title="Voice call" onclick="startCall('voice')" aria-label="Voice call"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button>
             <div class="menu-wrap">

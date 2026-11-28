@@ -70,6 +70,29 @@ name/logo/icon):
   `POST /api/messages/:id/edit` (sender only), reply fields
   (`replyTo`/`replyFrom`/`replyText`) on send.
 
+## V3.2 (2026-11-28) — real AI (Google Gemini, server-side only)
+- **A4CHAND AI is now a real AI** when a Gemini key is connected, and keeps
+  the built-in replies as a fallback when there is no key or Gemini is down.
+  Model: `gemini-2.0-flash` (Google's free tier).
+- **Key safety:** the key lives ONLY on the server — env `GEMINI_API_KEY`,
+  or the admin-only `app_settings` row set from the Admin panel
+  (Admin → “A4CHAND AI — Real AI (Google Gemini)” → paste key → Test).
+  It is never sent to any client, never in `public/*.js`, never logged, and
+  every status endpoint returns only `{ configured: true/false }`.
+  No key is in this repo, in any env file, or in any client response.
+- **What the AI can do with files:** when you send A4CHAND AI a photo/video
+  or a Google Drive link, the server passes the file name/type and the link
+  text to Gemini as context. The AI **cannot open, download, play or edit**
+  the file, and cannot render/edit video itself — it says so, then gives a
+  concrete plan (cut list, captions, hashtags). Replies stay in the language
+  you write in (Roman Urdu / Urdu / English).
+- **Voice call with A4CHAND AI:** tap 🎙️ in the AI chat header. The browser's
+  speech recognition turns your voice into a text message to the AI, and the
+  browser reads the AI's reply back out loud. No server voice pipeline, no
+  extra keys. Normal user-to-user voice/video calls are untouched.
+- **Get a free key:** Google AI Studio (aistudio.google.com) → Create API
+  key → paste it in the Admin panel → Test (the test calls Gemini with “hi”).
+
 ## V3.1 (2026-11-28) — theme, A4CHAND AI, notification actions, sigma logo
 - **Theme** — proper Light (white, as in the screenshots) and Dark modes, plus
   System default. Pick in Settings or the 3-dot menu; the choice is stored
@@ -116,6 +139,9 @@ Environment variables:
 | `PORT` | `3000` | HTTP port |
 | `DATABASE_URL` | `postgres://a4chand:a4chand-local@localhost:5432/a4chand` | Postgres (Neon in production) |
 | `ADMIN_TEMP_PASSWORD` | `a4chand-admin` | Temp password for the seeded admin |
+| `GEMINI_API_KEY` | *(none)* | Optional: Google Gemini key for real A4CHAND AI answers. If unset, the admin can paste one in the Admin panel instead; with no key the AI uses built-in replies. Never commit a real key. |
+| `GEMINI_MODEL` | `gemini-2.0-flash` | Gemini model used for A4CHAND AI. |
+| `GEMINI_API_BASE_URL` | *(Gemini endpoint)* | Override only for tests (points at a local mock). |
 
 On first start the server creates all tables from `schema.sql` and seeds the
 admin account.
@@ -130,14 +156,17 @@ admin account.
 ### Test
 
 ```bash
-npm test   # node test/smoke.js — needs the server running on :3000
+npm test      # node test/smoke.js — needs the server running on :3000
+npm run test:ai  # node test/ai-smoke.js — starts its own server on :3101 + a LOCAL mock Gemini (never Google, no real key)
 ```
 
 The smoke test registers two users (ali, ahmed), walks the whole
 pending → approve → login flow, sends text/emoji/image/view-once/gift,
 checks the admin auto-reply + welcome message (default and custom), both
 delete modes, a group, a community, a status, a second-session (cross-device)
-login, and a call-signalling handshake. Last run: **46/46 passed**.
+login, and a call-signalling handshake, plus the v3.2 Gemini admin guards,
+masked AI status, no-key-leak checks and built-in fallback. Last run:
+**86/86 passed** (plus **23/23** in the mock-Gemini AI suite, `npm run test:ai`).
 It uses a throwaway local database state — reset with:
 `TRUNCATE users, sessions, contacts, messages, groups, group_members,
 communities, community_members, community_groups, statuses, app_settings CASCADE;`

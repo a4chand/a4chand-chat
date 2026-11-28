@@ -277,6 +277,7 @@ body.dark .main { background: #0b1b26; }
 .ai-chip { flex-shrink: 0; border: 1px solid var(--teal); background: var(--teal-soft); color: var(--teal-dark); border-radius: 16px; padding: 7px 12px; font-size: 12px; font-weight: 700; animation: chipIn .2s ease; }
 body.dark .ai-chip { color: #5eead4; }
 .ai-tag { font-size: 11px; font-weight: 800; color: var(--teal-dark); }
+.ai-status-hint { font-size: 11px; color: var(--muted); align-self: center; flex-shrink: 0; white-space: nowrap; }
 .msg.me .ai-tag { color: #ccfbf1; }
 .ai-row { background: linear-gradient(90deg, rgba(13,148,136,.1), transparent); border: 1px solid rgba(13,148,136,.25); }
 .list-item { transition: background .15s ease, transform .12s ease; }

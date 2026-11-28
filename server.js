@@ -251,19 +251,17 @@ app.patch('/api/users/:username', auth, async (req, res, next) => {
     if (req.user.username !== target && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'You can only edit your own profile' });
     }
-    const { displayName, bio, avatarUrl, themePref, aiApiKey } = req.body || {};
+    const { displayName, bio, avatarUrl, themePref } = req.body || {};
     const theme = ['light', 'dark', 'system'].includes(themePref) ? themePref : null;
     await pool.query(
       `UPDATE users SET display_name = COALESCE(NULLIF($1,''), display_name),
         bio = COALESCE($2, bio), avatar_url = COALESCE($3, avatar_url),
-        theme_pref = COALESCE($5, theme_pref),
-        ai_api_key = COALESCE($6, ai_api_key)
+        theme_pref = COALESCE($5, theme_pref)
         WHERE username=$4`,
       [displayName !== undefined ? String(displayName).trim().slice(0, 40) : null,
        bio !== undefined ? String(bio).slice(0, 200) : null,
        avatarUrl !== undefined ? String(avatarUrl).slice(0, 500) : null, target,
-       theme,
-       aiApiKey !== undefined ? String(aiApiKey).slice(0, 200) : null]);
+       theme]);
     res.json({ user: await getUser(target) });
   } catch (e) { next(e); }
 });
@@ -346,7 +344,12 @@ app.delete('/api/admin/users/:username', auth, adminOnly, async (req, res, next)
   } catch (e) { next(e); }
 });
 app.get('/api/admin/settings', auth, adminOnly, async (req, res, next) => {
-  try { res.json({ settings: await getSettings() }); } catch (e) { next(e); }
+  try {
+    const s = await getSettings();
+    const g = await getGeminiStatus();
+    // The key itself is NEVER returned — only whether one is configured.
+    res.json({ settings: { ...s, geminiConfigured: g.configured, geminiSource: g.source } });
+  } catch (e) { next(e); }
 });
 app.post('/api/admin/settings', auth, adminOnly, async (req, res, next) => {
   try {
@@ -362,8 +365,42 @@ app.post('/api/admin/settings', auth, adminOnly, async (req, res, next) => {
          ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`,
         [req.body.welcomeMessage.slice(0, 1000)]);
     }
-    res.json({ settings: await getSettings() });
+    if (req.body.geminiApiKey !== undefined) await saveGeminiKey(req.body.geminiApiKey);
+    const s = await getSettings();
+    const g = await getGeminiStatus();
+    res.json({ settings: { ...s, geminiConfigured: g.configured, geminiSource: g.source } });
   } catch (e) { next(e); }
+});
+
+// ---------- A4CHAND AI — admin-only key management (server-side only) ----------
+// Any logged-in user may ask whether real AI is on (masked boolean only).
+app.get('/api/ai/status', auth, async (req, res, next) => {
+  try {
+    const g = await getGeminiStatus();
+    res.json({ configured: g.configured, model: g.model });
+  } catch (e) { next(e); }
+});
+app.get('/api/admin/ai/status', auth, adminOnly, async (req, res, next) => {
+  try { res.json(await getGeminiStatus()); } catch (e) { next(e); }
+});
+app.post('/api/admin/ai/key', auth, adminOnly, async (req, res, next) => {
+  try {
+    if (typeof req.body.geminiApiKey !== 'string') return res.status(400).json({ error: 'No key provided' });
+    const saved = await saveGeminiKey(req.body.geminiApiKey);
+    res.json({ ok: true, configured: saved.configured });
+  } catch (e) { next(e); }
+});
+app.post('/api/admin/ai/test', auth, adminOnly, async (req, res, next) => {
+  try {
+    const g = await getGeminiStatus();
+    if (!g.configured) return res.status(400).json({ ok: false, error: 'No Gemini API key configured yet. Paste a free key from Google AI Studio first.' });
+    const reply = await callGemini('Reply with exactly this one word: ok',
+      'You are a connectivity test. Reply with exactly the word the user asked for, nothing else.');
+    res.json({ ok: true, reply });
+  } catch (e) {
+    // Never include the key or provider internals in the error.
+    res.status(502).json({ ok: false, error: 'Gemini test failed: ' + (e.message || 'request failed') + '. Check the key in Google AI Studio — it may be wrong, revoked, or out of free quota.' });
+  }
 });
 
 // ---------- contacts ----------
@@ -490,9 +527,122 @@ function aiReplyFor(rawText, fromName) {
     ? `Samajh gaya! ✨ Main is mein madad kar sakta hoon:\n\n• Kisi message ka reply chahiye? Message paste karo + “reply draft karo” likho.\n• Koi message likhwana hai? “likho: [topic]” likho.\n• “bio ideas”, “status ideas” ya “joke sunao” bhi try karo!\n\nKya likhwana hai?`
     : `Got it! ✨ Here's how I can help:\n\n• Need a reply? Paste the message + write “draft a reply”.\n• Want me to write something? Write “write: [topic]”.\n• Try “bio ideas”, “status ideas” or “tell me a joke”!\n\nWhat would you like me to write?`;
 }
-async function maybeAiReply(chatId, from, recipients, text) {
+// ---------- A4CHAND AI — real AI (Google Gemini, server-side only) ----------
+// The Gemini key lives ONLY on the server: env GEMINI_API_KEY, or the
+// admin-only app_settings row 'geminiApiKey'. It is NEVER sent to any
+// client, NEVER written into public/*.js, and NEVER logged. Clients only
+// ever see { configured: true/false }.
+// GEMINI_API_BASE_URL exists so tests can point at a local mock instead of
+// Google; in production it defaults to the real Gemini endpoint.
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+const GEMINI_API_BASE_URL = process.env.GEMINI_API_BASE_URL
+  || `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+const AI_SYSTEM_PROMPT = `You are A4CHAND AI, the helpful built-in assistant inside the A4CHAND chat app.
+Reply in the SAME language the user writes in (Roman Urdu, Urdu script, or English) and keep replies concise and useful.
+You draft message replies, write birthday / sorry / thanks messages, suggest bio and status ideas, and help plan video edits.
+If the user shares a file name/type or a Google Drive link, you CANNOT open, download, play or edit that file, and you CANNOT render or edit video yourself — say so plainly in one line, then give a concrete plan instead: a cut list with timestamps, caption options, and hashtags.
+Never claim you opened a link, watched a video, or edited a file. Never ask the user for passwords or API keys.`;
+
+async function getGeminiKey() {
+  if (process.env.GEMINI_API_KEY) return { key: process.env.GEMINI_API_KEY, source: 'env' };
+  try {
+    const { rows } = await pool.query("SELECT value FROM app_settings WHERE key='geminiApiKey'");
+    if (rows[0] && rows[0].value) return { key: rows[0].value, source: 'settings' };
+  } catch (e) { /* no key stored yet */ }
+  return { key: null, source: 'none' };
+}
+async function getGeminiStatus() {
+  const { source } = await getGeminiKey();
+  return { configured: source !== 'none', source, model: GEMINI_MODEL };
+}
+async function saveGeminiKey(key) {
+  const k = String(key || '').trim().slice(0, 200);
+  if (!k) {
+    await pool.query("DELETE FROM app_settings WHERE key='geminiApiKey'");
+    return { configured: false };
+  }
+  await pool.query(
+    `INSERT INTO app_settings (key, value) VALUES ('geminiApiKey', $1)
+     ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, [k]);
+  return { configured: true };
+}
+// One Gemini call. Returns the reply text, or null when no key is configured.
+// Throws on API failure — the error message carries only the HTTP status.
+async function callGemini(userText, systemInstruction) {
+  const { key } = await getGeminiKey();
+  if (!key) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    const res = await fetch(GEMINI_API_BASE_URL + '?key=' + encodeURIComponent(key), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction || AI_SYSTEM_PROMPT }] },
+        contents: [{ role: 'user', parts: [{ text: userText }] }],
+        generationConfig: { temperature: 0.7, maxOutputTokens: 1024 },
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const err = new Error('Gemini request failed (' + res.status + ')');
+      err.status = res.status;
+      throw err;
+    }
+    const data = await res.json();
+    const text = (data && data.candidates && data.candidates[0] && data.candidates[0].content
+      && data.candidates[0].content.parts || [])
+      .map((p) => p.text || '').join('').trim();
+    if (!text) throw new Error('Gemini returned an empty reply');
+    return text;
+  } finally { clearTimeout(timer); }
+}
+// Build the user prompt for an AI-chat message, with attachment / Drive-link
+// context. Files are described by name + type only — the model never receives
+// file bytes and cannot open links, so the prompt says so up front.
+function buildAiChatPrompt({ text, type, mediaUrl, from, historyText }) {
+  const parts = [];
+  if (historyText) parts.push('Recent chat (oldest first):\n' + historyText);
+  const driveLinks = String(text || '').match(/https?:\/\/[^\s]*(drive\.google\.com|docs\.google\.com)[^\s]*/gi) || [];
+  if (type && type !== 'text') {
+    const fileName = String(mediaUrl || '').split('/').pop() || type;
+    parts.push(`[Attachment: a ${type} file named "${fileName}". You cannot open, play or edit this file — describe what you would need, then give a plan for it.]`);
+  }
+  if (driveLinks.length) {
+    parts.push(`[The user shared this Google Drive link: ${driveLinks[0]}. You cannot open or download it. Give a concrete plan for what they want done with it instead of claiming you opened it.]`);
+  }
+  parts.push(`${from || 'User'}: ${text || '(sent an attachment with no caption)'}`);
+  return parts.join('\n\n');
+}
+async function callGeminiForChat({ text, type, mediaUrl, from, historyText }) {
+  const { key } = await getGeminiKey();
+  if (!key) return null;
+  return callGemini(buildAiChatPrompt({ text, type, mediaUrl, from, historyText }), AI_SYSTEM_PROMPT);
+}
+async function maybeAiReply(chatId, from, recipients, message) {
   if (groupIdUnused(chatId) || !recipients.includes(AI_USERNAME) || from === AI_USERNAME) return;
-  const replyText = aiReplyFor(text, from);
+  const msg = typeof message === 'string' ? { text: message, type: 'text', mediaUrl: '' } : (message || {});
+  const text = String(msg.text || '').trim();
+  // Recent chat history so the real AI can answer in context (last 8 messages).
+  let historyText = '';
+  try {
+    const { rows } = await pool.query(
+      'SELECT sender, text, type FROM messages WHERE chat_id=$1 ORDER BY created_at DESC LIMIT 8', [chatId]);
+    historyText = rows.reverse()
+      .filter((r) => r.text)
+      .map((r) => `${r.sender === AI_USERNAME ? 'A4CHAND AI' : r.sender}: ${String(r.text).slice(0, 300)}`)
+      .join('\n');
+  } catch (e) { /* history is best-effort; the reply still works without it */ }
+  let replyText = null;
+  try {
+    replyText = await callGeminiForChat({ text, type: msg.type || 'text', mediaUrl: msg.mediaUrl || '', from, historyText });
+  } catch (e) {
+    // Real AI failed (bad key, quota, network) — fall back to built-in replies.
+    // err.message carries only an HTTP status, never the key.
+    console.error('[ai] Gemini failed, using built-in fallback:', e.message);
+    replyText = null;
+  }
+  if (!replyText) replyText = aiReplyFor(text, from);
   const auto = {
     id: uid(), chatId, from: AI_USERNAME, type: 'text', text: replyText,
     mediaUrl: '', gift: '', viewOnce: false, autoReply: false,
@@ -607,8 +757,10 @@ app.post('/api/messages', auth, async (req, res, next) => {
         io.to(from).emit('message:new', { message: auto });
       }
     }
-    // ---- A4CHAND AI: anyone messaging the bot gets an instant built-in reply ----
-    if (!groupId) await maybeAiReply(chatId, from, recipients, m.text);
+    // ---- A4CHAND AI: anyone messaging the bot gets an instant reply ----
+    // Pass the whole message (text + attachment type/url) so the AI can
+    // plan around files and Drive links. Falls back to built-in replies.
+    if (!groupId) await maybeAiReply(chatId, from, recipients, m);
     res.status(201).json({ message: m });
   } catch (e) { next(e); }
 });
