@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>A4CHAND — Chat, Call & Share</title>
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#6d28d9">
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" type="image/svg+xml" href="/logo.svg">
+</head>
+<body>
+
+<!-- ============ AUTH ============ -->
+<div id="auth-screen" class="auth-screen">
+  <div class="auth-card">
+    <div class="logo"><img src="/logo.svg" class="logo-img" alt="A4CHAND logo"> A4CHAND</div>
+    <p class="tagline">Chat, call &amp; share — with just a username.</p>
+    <div class="auth-tabs">
+      <button id="tab-login" class="auth-tab active" onclick="showAuthTab('login')">Log in</button>
+      <button id="tab-register" class="auth-tab" onclick="showAuthTab('register')">Sign up</button>
+    </div>
+    <div id="auth-error" class="error hidden"></div>
+    <form id="login-form" onsubmit="doLogin(event)">
+      <input id="login-username" placeholder="Username" autocomplete="username" required>
+      <input id="login-password" type="password" placeholder="Password" autocomplete="current-password" required>
+      <button type="submit" class="btn-primary">Log in</button>
+    </form>
+    <form id="register-form" class="hidden" onsubmit="doRegister(event)">
+      <input id="reg-username" placeholder="Choose a username (3–20 chars)" autocomplete="username" required>
+      <input id="reg-display" placeholder="Display name (optional)">
+      <input id="reg-password" type="password" placeholder="Password (min 4 chars)" autocomplete="new-password" required>
+      <button type="submit" class="btn-primary">Create account</button>
+      <p class="hint">No phone number needed — just a username &amp; password.</p>
+    </form>
+  </div>
+</div>
+
+<!-- ============ APP ============ -->
+<div id="app" class="app hidden">
+  <header class="topbar">
+    <div class="brand"><img src="/logo.svg" class="logo-img small" alt="A4CHAND logo"> A4CHAND</div>
+    <div class="topbar-right">
+      <span id="me-label" class="me-label"></span>
+      <button class="icon-btn" title="Notifications" onclick="toggleNotifs()" id="notif-btn">🔔</button>
+      <button class="icon-btn" title="Log out" onclick="doLogout()">🚪</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <!-- sidebar -->
+    <aside class="sidebar">
+      <div class="search-row">
+        <input id="search-input" placeholder="Search username…  (exact)" onkeydown="if(event.key==='Enter')searchUser()">
+        <button class="add-btn" title="Add person" onclick="searchUser()">＋</button>
+      </div>
+      <div id="search-result" class="search-result hidden"></div>
+      <nav class="tabs">
+        <button class="tab active" data-tab="chats" onclick="switchTab('chats')">💬 Chats <span id="badge-chats" class="badge hidden"></span></button>
+        <button class="tab" data-tab="status" onclick="switchTab('status')">● Status</button>
+        <button class="tab" data-tab="groups" onclick="switchTab('groups')">👥 Groups</button>
+        <button class="tab" data-tab="communities" onclick="switchTab('communities')">🏘 Communities</button>
+        <button class="tab" data-tab="contacts" onclick="switchTab('contacts')">👤 Contacts</button>
+        <button class="tab hidden" data-tab="admin" id="tab-admin" onclick="switchTab('admin')">🛡 Admin</button>
+        <button class="tab" data-tab="settings" onclick="switchTab('settings')">⚙️ Settings</button>
+      </nav>
+      <div id="panel-chats" class="panel"><div id="chat-list" class="list"></div></div>
+      <div id="panel-status" class="panel hidden">
+        <button class="btn-primary small" onclick="openStatusComposer()">＋ Post status</button>
+        <div id="status-feed" class="list"></div>
+      </div>
+      <div id="panel-groups" class="panel hidden">
+        <button class="btn-primary small" onclick="openGroupComposer()">＋ New group</button>
+        <div id="group-list" class="list"></div>
+      </div>
+      <div id="panel-communities" class="panel hidden">
+        <button class="btn-primary small" onclick="openCommunityComposer()">＋ New community</button>
+        <div id="community-list" class="list"></div>
+      </div>
+      <div id="panel-contacts" class="panel hidden"><div id="contact-list" class="list"></div></div>
+      <div id="panel-admin" class="panel hidden"><div id="admin-list" class="list"></div></div>
+      <div id="panel-settings" class="panel hidden">
+        <div class="settings-box">
+          <h3>My profile</h3>
+          <img id="settings-avatar" class="avatar-lg" src="" alt="">
+          <label>Profile photo <input type="file" id="avatar-file" accept="image/*" onchange="uploadAvatar(event)"></label>
+          <label>Display name <input id="set-display" maxlength="40"></label>
+          <label>Bio / About <input id="set-bio" maxlength="200" placeholder="Hey, I'm on A4CHAND!"></label>
+          <label>Username <input id="set-username" disabled></label>
+          <button class="btn-primary small" onclick="saveProfile()">Save profile</button>
+          <h3>Change password</h3>
+          <input id="pw-old" type="password" placeholder="Current password">
+          <input id="pw-new" type="password" placeholder="New password (min 4 chars)">
+          <button class="btn-primary small" onclick="changePassword()">Change password</button>
+          <h3>Sounds &amp; animations</h3>
+          <label class="sound-row"><input type="checkbox" id="sound-toggle" checked onchange="setSoundEnabled(this.checked)"> 🔊 Sounds on every tap</label>
+          <p class="hint">Animations play on every tap. Turn sounds off here if you want silence.</p>
+          <div id="settings-msg" class="ok hidden"></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- chat area -->
+    <main class="main">
+      <div id="empty-state" class="empty-state">
+        <div class="empty-emoji">💬</div>
+        <h2>Welcome to A4CHAND</h2>
+        <p>Search a username above (＋) to add a person, then start chatting.<br>
+        Send text, photos, videos, view-once media, gifts — and make voice &amp; video calls.</p>
+      </div>
+
+      <div id="chat-view" class="chat-view hidden">
+        <div class="chat-header">
+          <img id="chat-avatar" class="avatar" src="" alt="">
+          <div class="chat-title">
+            <div id="chat-name">—</div>
+            <div id="chat-sub" class="chat-sub">—</div>
+          </div>
+          <div class="chat-actions">
+            <button class="icon-btn" title="Voice call" onclick="startCall('voice')">📞</button>
+            <button class="icon-btn" title="Video call" onclick="startCall('video')">🎥</button>
+            <button class="icon-btn" title="Chat info" onclick="showChatInfo()">ℹ️</button>
+          </div>
+        </div>
+        <div id="messages" class="messages"></div>
+        <div id="typing-ind" class="typing-ind hidden"></div>
+        <div class="composer">
+          <button class="icon-btn" title="Emoji" onclick="togglePicker('emoji-picker')">😀</button>
+          <button class="icon-btn" title="Send gift" onclick="togglePicker('gift-picker')">🎁</button>
+          <button class="icon-btn" title="Attach photo / video" onclick="document.getElementById('file-input').click()">📎</button>
+          <input type="file" id="file-input" accept="image/*,video/*" class="hidden" onchange="sendMedia(event)">
+          <label class="once-toggle" title="View once — disappears after opening"><input type="checkbox" id="view-once"> 👁️ once</label>
+          <input id="msg-input" placeholder="Type a message…" autocomplete="off" onkeydown="onMsgKey(event)" oninput="onTyping()">
+          <button class="btn-primary send" onclick="sendText()">➤</button>
+        </div>
+        <div id="emoji-picker" class="picker hidden"></div>
+        <div id="gift-picker" class="picker hidden"></div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<!-- ============ CALL OVERLAY ============ -->
+<div id="call-overlay" class="call-overlay hidden">
+  <div class="call-box">
+    <div id="call-status">Calling…</div>
+    <div class="call-videos">
+      <video id="remote-video" autoplay playsinline></video>
+      <video id="local-video" autoplay playsinline muted></video>
+    </div>
+    <div id="call-peer" class="call-peer">—</div>
+    <div class="call-buttons">
+      <button id="mute-btn" class="call-btn" onclick="toggleMute()">🔇 Mute</button>
+      <button id="cam-btn" class="call-btn" onclick="toggleCamera()">🎥 Camera</button>
+      <button class="call-btn end" onclick="endCall()">📵 End</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ INCOMING CALL ============ -->
+<div id="incoming-call" class="modal hidden">
+  <div class="modal-card">
+    <div class="incoming-emoji">📞</div>
+    <h3 id="incoming-text">Incoming call</h3>
+    <div class="row">
+      <button class="btn-primary" onclick="acceptCall()">✅ Accept</button>
+      <button class="btn-danger" onclick="declineCall()">❌ Decline</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ GENERIC MODAL ============ -->
+<div id="modal" class="modal hidden">
+  <div class="modal-card" id="modal-card"></div>
+</div>
+
+<!-- toasts -->
+<div id="toasts" class="toasts"></div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

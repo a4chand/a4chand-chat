@@ -1,0 +1,807 @@
+/**
+ * A4CHAND — original-branded 1:1 + group chat web app.
+ * Auth: username + password (bcrypt-hashed). No phone numbers.
+ * New accounts are PENDING until admin A4CHAND approves them.
+ * Data: Postgres (Neon free tier in production, local Postgres 16 for dev).
+ * Media: stored server-side in uploads/ and served by the server.
+ * Cross-device: the server DB is the single source of truth — login from
+ * any device loads everything fresh; nothing important lives in localStorage.
+ */
+'use strict';
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const multer = require('multer');
+const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { pool, init: initDb, ADMIN_USERNAME, ADMIN_TEMP_PASSWORD } = require('./db');
+
+const PORT = process.env.PORT || 3000;
+const UPLOAD_DIR = path.join(__dirname, 'uploads');
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+const uid = () => crypto.randomUUID();
+const now = () => Date.now();
+const norm = (u) => String(u || '').trim().toLowerCase();
+const validUsername = (u) => /^[a-z0-9_.]{3,20}$/.test(norm(u));
+const chatIdFor = (a, b) => [norm(a), norm(b)].sort().join('|');
+const otherParty = (chatId, me) => { const [a, b] = chatId.split('|'); return a === norm(me) ? b : a; };
+
+function deleteMediaFile(url) {
+  if (!url || !url.startsWith('/uploads/')) return;
+  fs.unlink(path.join(__dirname, url), () => {});
+}
+
+// ---------- row mappers ----------
+const mapUser = (r) => r ? {
+  username: r.username, displayName: r.display_name, bio: r.bio || '',
+  avatarUrl: r.avatar_url || '', role: r.role, verified: !!r.verified,
+  approved: !!r.approved, banned: !!r.banned,
+  createdAt: Number(r.created_at), lastSeen: Number(r.last_seen),
+} : null;
+const mapMsg = (r) => r ? {
+  id: r.id, chatId: r.chat_id, from: r.sender, type: r.type, text: r.text || '',
+  mediaUrl: r.media_url || '', gift: r.gift || '', viewOnce: !!r.view_once,
+  autoReply: !!r.auto_reply, deletedForEveryone: !!r.deleted_for_everyone,
+  viewedBy: r.viewed_by || [], readBy: r.read_by || [], deletedFor: r.deleted_for || [],
+  createdAt: Number(r.created_at),
+} : null;
+const mapStatus = (r) => r ? {
+  id: r.id, user: r.username, type: r.type, text: r.text || '',
+  mediaUrl: r.media_url || '', createdAt: Number(r.created_at),
+  expiresAt: Number(r.expires_at), viewers: r.viewers || [],
+} : null;
+
+async function getUser(username) {
+  const { rows } = await pool.query('SELECT * FROM users WHERE username=$1', [norm(username)]);
+  return mapUser(rows[0]);
+}
+async function getGroup(id) {
+  const { rows } = await pool.query('SELECT * FROM groups WHERE id=$1', [id]);
+  if (!rows[0]) return null;
+  const m = await pool.query('SELECT username, is_admin FROM group_members WHERE group_id=$1', [id]);
+  return {
+    id: rows[0].id, name: rows[0].name, description: rows[0].description || '',
+    avatarUrl: rows[0].avatar_url || '', createdBy: rows[0].created_by,
+    communityId: rows[0].community_id, createdAt: Number(rows[0].created_at),
+    members: m.rows.map((x) => x.username), admins: m.rows.filter((x) => x.is_admin).map((x) => x.username),
+  };
+}
+async function getSettings() {
+  const { rows } = await pool.query('SELECT key, value FROM app_settings');
+  const s = { autoReply: '', welcomeMessage: '' };
+  rows.forEach((r) => { if (r.key in s) s[r.key] = r.value; });
+  return s;
+}
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: '*' } });
+const onlineUsers = {}; // username -> socket.id (presence only, not data)
+
+app.use(express.json({ limit: '2mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+app.use('/uploads', express.static(UPLOAD_DIR));
+
+const storage = multer.diskStorage({
+  destination: UPLOAD_DIR,
+  filename: (req, file, cb) => cb(null, uid() + (path.extname(file.originalname || '').toLowerCase() || '.bin')),
+});
+const mediaUpload = multer({
+  storage, limits: { fileSize: 50 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => /^(image|video)\//.test(file.mimetype) ? cb(null, true) : cb(new Error('Only images and videos are allowed')),
+});
+const avatarUpload = multer({
+  storage, limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => /^image\//.test(file.mimetype) ? cb(null, true) : cb(new Error('Only images are allowed for avatars')),
+});
+
+// ---------- auth middleware ----------
+async function auth(req, res, next) {
+  const t = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!t) return res.status(401).json({ error: 'Not logged in' });
+  try {
+    const { rows } = await pool.query(
+      'SELECT u.* FROM sessions s JOIN users u ON u.username = s.username WHERE s.token=$1', [t]);
+    const u = mapUser(rows[0]);
+    if (!u) return res.status(401).json({ error: 'Session expired — please log in again' });
+    if (u.banned) return res.status(403).json({ error: 'This account has been banned by the admin' });
+    if (!u.approved) return res.status(403).json({ error: 'Waiting for admin approval', code: 'pending_approval' });
+    req.user = u;
+    next();
+  } catch (e) { next(e); }
+}
+function adminOnly(req, res, next) {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  next();
+}
+async function issueToken(username) {
+  const t = crypto.randomBytes(32).toString('hex');
+  await pool.query('INSERT INTO sessions (token, username, created_at) VALUES ($1,$2,$3)', [t, username, now()]);
+  return t;
+}
+
+// ---------- health ----------
+app.get('/api/healthz', async (req, res) => {
+  const { rows } = await pool.query('SELECT COUNT(*)::int AS n FROM users');
+  res.json({ status: 'ok', app: 'A4CHAND', users: rows[0].n });
+});
+
+// ---------- auth routes (signup is PENDING until admin approves) ----------
+app.post('/api/auth/register', async (req, res, next) => {
+  try {
+    const username = norm(req.body.username);
+    const { password, displayName } = req.body || {};
+    if (!validUsername(username)) return res.status(400).json({ error: 'Username must be 3-20 chars: letters, numbers, _ or .' });
+    if (!password || String(password).length < 4) return res.status(400).json({ error: 'Password must be at least 4 characters' });
+    const exists = await getUser(username);
+    if (exists) return res.status(409).json({ error: 'Username already taken' });
+    await pool.query(
+      `INSERT INTO users (username, display_name, password_hash, bio, avatar_url, role, verified, approved, banned, created_at, last_seen)
+       VALUES ($1,$2,$3,'','', 'user', FALSE, FALSE, FALSE, $4, $4)`,
+      [username, (displayName || username).trim().slice(0, 40), bcrypt.hashSync(String(password), 10), now()]);
+    res.status(201).json({
+      pending: true, username,
+      message: 'Account created! It is waiting for admin (A4CHAND) approval. You can log in after the admin approves you.',
+    });
+  } catch (e) { next(e); }
+});
+
+app.post('/api/auth/login', async (req, res, next) => {
+  try {
+    const username = norm(req.body.username);
+    const { rows } = await pool.query('SELECT * FROM users WHERE username=$1', [username]);
+    const u = mapUser(rows[0]);
+    if (!u) return res.status(404).json({ error: 'No account with that username' });
+    if (u.banned) return res.status(403).json({ error: 'This account has been banned by the admin' });
+    if (!u.approved) {
+      return res.status(403).json({ error: 'Your account is waiting for admin approval. Please wait for A4CHAND to approve it.', code: 'pending_approval' });
+    }
+    if (!bcrypt.compareSync(String(req.body.password || ''), rows[0].password_hash)) {
+      return res.status(401).json({ error: 'Wrong password' });
+    }
+    await pool.query('UPDATE users SET last_seen=$1 WHERE username=$2', [now(), username]);
+    res.json({ token: await issueToken(username), user: { ...u, online: !!onlineUsers[username] } });
+  } catch (e) { next(e); }
+});
+
+app.post('/api/auth/change-password', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT password_hash FROM users WHERE username=$1', [req.user.username]);
+    if (!bcrypt.compareSync(String(req.body.oldPassword || ''), rows[0].password_hash)) {
+      return res.status(401).json({ error: 'Current password is wrong' });
+    }
+    if (!req.body.newPassword || String(req.body.newPassword).length < 4) {
+      return res.status(400).json({ error: 'New password must be at least 4 characters' });
+    }
+    await pool.query('UPDATE users SET password_hash=$1 WHERE username=$2',
+      [bcrypt.hashSync(String(req.body.newPassword), 10), req.user.username]);
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+app.post('/api/auth/logout', auth, async (req, res, next) => {
+  try {
+    const t = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    await pool.query('DELETE FROM sessions WHERE token=$1', [t]);
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+// who am I — fresh profile from the DB (used on every login/boot, any device)
+app.get('/api/auth/me', auth, (req, res) => {
+  res.json({ user: { ...req.user, online: true } });
+});
+
+// ---------- users / profile ----------
+app.get('/api/users/search', auth, async (req, res, next) => {
+  try {
+    const u = await getUser(req.query.username);
+    if (!u) return res.status(404).json({ error: 'No user found with that exact username' });
+    res.json({ user: { ...u, online: !!onlineUsers[u.username] } });
+  } catch (e) { next(e); }
+});
+app.get('/api/users/:username', auth, async (req, res, next) => {
+  try {
+    const u = await getUser(req.params.username);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    res.json({ user: { ...u, online: !!onlineUsers[u.username] } });
+  } catch (e) { next(e); }
+});
+app.patch('/api/users/:username', auth, async (req, res, next) => {
+  try {
+    const target = norm(req.params.username);
+    const u = await getUser(target);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    if (req.user.username !== target && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'You can only edit your own profile' });
+    }
+    const { displayName, bio, avatarUrl } = req.body || {};
+    await pool.query(
+      `UPDATE users SET display_name = COALESCE(NULLIF($1,''), display_name),
+        bio = COALESCE($2, bio), avatar_url = COALESCE($3, avatar_url) WHERE username=$4`,
+      [displayName !== undefined ? String(displayName).trim().slice(0, 40) : null,
+       bio !== undefined ? String(bio).slice(0, 200) : null,
+       avatarUrl !== undefined ? String(avatarUrl).slice(0, 500) : null, target]);
+    res.json({ user: await getUser(target) });
+  } catch (e) { next(e); }
+});
+
+// ---------- uploads (server-side storage) ----------
+app.post('/api/upload', auth, mediaUpload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No file received' });
+  const kind = req.file.mimetype.startsWith('image/') ? 'image' : 'video';
+  res.json({ url: '/uploads/' + req.file.filename, kind, size: req.file.size });
+});
+app.post('/api/upload/avatar', auth, avatarUpload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No file received' });
+  res.json({ url: '/uploads/' + req.file.filename });
+});
+
+// ---------- admin ----------
+app.get('/api/admin/users', auth, adminOnly, async (req, res, next) => {
+  try {
+    const filter = req.query.status; // pending | approved | banned | all
+    let where = '';
+    if (filter === 'pending') where = "WHERE approved=FALSE AND banned=FALSE";
+    else if (filter === 'approved') where = 'WHERE approved=TRUE';
+    else if (filter === 'banned') where = 'WHERE banned=TRUE';
+    const { rows } = await pool.query(`SELECT * FROM users ${where} ORDER BY created_at DESC`);
+    res.json({ users: rows.map((r) => ({ ...mapUser(r), online: !!onlineUsers[r.username] })) });
+  } catch (e) { next(e); }
+});
+app.post('/api/admin/users/:username/approve', auth, adminOnly, async (req, res, next) => {
+  try {
+    const u = await getUser(req.params.username);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    await pool.query('UPDATE users SET approved=TRUE WHERE username=$1', [u.username]);
+    // automatic welcome message from the admin (customisable in the admin panel)
+    const s = await getSettings();
+    if (s.welcomeMessage) {
+      const chatId = chatIdFor(ADMIN_USERNAME, u.username);
+      const wid = uid();
+      await pool.query(
+        `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, deleted_for, created_at)
+         VALUES ($1,$2,$3,'text',$4,'','',FALSE,TRUE,FALSE,'{}',$5,'{}',$6)`,
+        [wid, chatId, ADMIN_USERNAME, String(s.welcomeMessage).slice(0, 1000), [ADMIN_USERNAME], now()]);
+      io.to(u.username).emit('message:new', { message: {
+        id: wid, chatId, from: ADMIN_USERNAME, type: 'text', text: String(s.welcomeMessage).slice(0, 1000),
+        mediaUrl: '', gift: '', viewOnce: false, autoReply: true, deletedForEveryone: false,
+        viewedBy: [], readBy: [ADMIN_USERNAME], deletedFor: [], createdAt: now(),
+      } });
+    }
+    io.to(u.username).emit('approved', { by: req.user.username });
+    res.json({ ok: true, user: { ...(await getUser(u.username)) } });
+  } catch (e) { next(e); }
+});
+app.post('/api/admin/users/:username/ban', auth, adminOnly, async (req, res, next) => {
+  try {
+    const u = await getUser(req.params.username);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    if (u.role === 'admin') return res.status(400).json({ error: 'Cannot ban an admin' });
+    await pool.query('UPDATE users SET banned=TRUE WHERE username=$1', [u.username]);
+    await pool.query('DELETE FROM sessions WHERE username=$1', [u.username]);
+    io.to(u.username).emit('banned', { by: req.user.username });
+    res.json({ ok: true, user: await getUser(u.username) });
+  } catch (e) { next(e); }
+});
+app.post('/api/admin/users/:username/unban', auth, adminOnly, async (req, res, next) => {
+  try {
+    const u = await getUser(req.params.username);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    await pool.query('UPDATE users SET banned=FALSE WHERE username=$1', [u.username]);
+    res.json({ ok: true, user: await getUser(u.username) });
+  } catch (e) { next(e); }
+});
+app.delete('/api/admin/users/:username', auth, adminOnly, async (req, res, next) => {
+  try {
+    const target = norm(req.params.username);
+    const u = await getUser(target);
+    if (!u) return res.status(404).json({ error: 'User not found' });
+    if (u.role === 'admin') return res.status(400).json({ error: 'Cannot remove an admin' });
+    await pool.query('DELETE FROM users WHERE username=$1', [target]);
+    io.to(target).emit('removed', { by: req.user.username });
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+app.get('/api/admin/settings', auth, adminOnly, async (req, res, next) => {
+  try { res.json({ settings: await getSettings() }); } catch (e) { next(e); }
+});
+app.post('/api/admin/settings', auth, adminOnly, async (req, res, next) => {
+  try {
+    if (typeof req.body.autoReply === 'string') {
+      await pool.query(
+        `INSERT INTO app_settings (key, value) VALUES ('autoReply', $1)
+         ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`,
+        [req.body.autoReply.slice(0, 1000)]);
+    }
+    if (typeof req.body.welcomeMessage === 'string') {
+      await pool.query(
+        `INSERT INTO app_settings (key, value) VALUES ('welcomeMessage', $1)
+         ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`,
+        [req.body.welcomeMessage.slice(0, 1000)]);
+    }
+    res.json({ settings: await getSettings() });
+  } catch (e) { next(e); }
+});
+
+// ---------- contacts ----------
+app.get('/api/contacts', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT c.*, u.display_name, u.bio, u.avatar_url, u.role, u.verified, u.approved, u.banned, u.created_at, u.last_seen
+       FROM contacts c LEFT JOIN users u ON u.username = c.username WHERE c.owner=$1 ORDER BY c.added_at DESC`,
+      [req.user.username]);
+    res.json({ contacts: rows.map((r) => ({
+      owner: r.owner, username: r.username, displayName: r.display_name, addedAt: Number(r.added_at),
+      user: r.username ? { ...mapUser({ ...r, display_name: r.display_name }), online: !!onlineUsers[r.username] } : null,
+    })) });
+  } catch (e) { next(e); }
+});
+app.post('/api/contacts', auth, async (req, res, next) => {
+  try {
+    const username = norm(req.body.username);
+    const displayName = String(req.body.displayName || '').trim().slice(0, 40);
+    const target = await getUser(username);
+    if (!target) return res.status(404).json({ error: 'No user with that username' });
+    if (username === req.user.username) return res.status(400).json({ error: 'You cannot add yourself' });
+    const { rows } = await pool.query('SELECT * FROM contacts WHERE owner=$1 AND username=$2', [req.user.username, username]);
+    if (rows[0]) {
+      if (displayName) await pool.query('UPDATE contacts SET display_name=$1 WHERE owner=$2 AND username=$3', [displayName, req.user.username, username]);
+      return res.json({ contact: { owner: req.user.username, username, displayName: displayName || rows[0].display_name }, already: true });
+    }
+    const name = displayName || target.displayName;
+    await pool.query('INSERT INTO contacts (owner, username, display_name, added_at) VALUES ($1,$2,$3,$4)',
+      [req.user.username, username, name, now()]);
+    res.status(201).json({ contact: { owner: req.user.username, username, displayName: name } });
+  } catch (e) { next(e); }
+});
+app.patch('/api/contacts/:username', auth, async (req, res, next) => {
+  try {
+    const name = String(req.body.displayName || '').trim().slice(0, 40);
+    const { rowCount } = await pool.query('UPDATE contacts SET display_name=$1 WHERE owner=$2 AND username=$3',
+      [name, req.user.username, norm(req.params.username)]);
+    if (!rowCount) return res.status(404).json({ error: 'Contact not found' });
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+app.delete('/api/contacts/:username', auth, async (req, res, next) => {
+  try {
+    const { rowCount } = await pool.query('DELETE FROM contacts WHERE owner=$1 AND username=$2',
+      [req.user.username, norm(req.params.username)]);
+    if (!rowCount) return res.status(404).json({ error: 'Contact not found' });
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+// ---------- messages ----------
+async function canAccessChat(chatId, me) {
+  if (chatId.startsWith('group:')) {
+    const { rows } = await pool.query('SELECT 1 FROM group_members WHERE group_id=$1 AND username=$2', [chatId.slice(6), me]);
+    return !!rows[0];
+  }
+  const [a, b] = chatId.split('|');
+  return a === me || b === me;
+}
+app.get('/api/messages/:chatId', auth, async (req, res, next) => {
+  try {
+    const chatId = decodeURIComponent(req.params.chatId);
+    if (!(await canAccessChat(chatId, req.user.username))) return res.status(403).json({ error: 'No access to this chat' });
+    const { rows } = await pool.query(
+      'SELECT * FROM messages WHERE chat_id=$1 AND NOT ($2 = ANY(deleted_for)) ORDER BY created_at ASC',
+      [chatId, req.user.username]);
+    // mark as read by me
+    await pool.query(
+      `UPDATE messages SET read_by = array_append(read_by, $2)
+       WHERE chat_id=$1 AND sender <> $2 AND NOT ($2 = ANY(read_by))`,
+      [chatId, req.user.username]);
+    res.json({ messages: rows.map(mapMsg) });
+  } catch (e) { next(e); }
+});
+
+app.post('/api/messages', auth, async (req, res, next) => {
+  try {
+    const { to, groupId, type, text, mediaUrl, gift, viewOnce } = req.body || {};
+    const from = req.user.username;
+    let chatId, recipients = [];
+    if (groupId) {
+      const g = await getGroup(groupId);
+      if (!g) return res.status(404).json({ error: 'Group not found' });
+      if (!g.members.includes(from)) return res.status(403).json({ error: 'You are not a member of this group' });
+      chatId = 'group:' + g.id;
+      recipients = g.members.filter((m) => m !== from);
+    } else {
+      const peer = norm(to);
+      const peerUser = await getUser(peer);
+      if (!peerUser) return res.status(404).json({ error: 'Recipient not found' });
+      if (peer === from) return res.status(400).json({ error: 'You cannot message yourself' });
+      chatId = chatIdFor(from, peer);
+      recipients = [peer];
+    }
+    const mtype = ['text', 'image', 'video', 'gift'].includes(type) ? type : 'text';
+    if (mtype === 'text' && !String(text || '').trim()) return res.status(400).json({ error: 'Message text is empty' });
+    if ((mtype === 'image' || mtype === 'video') && !mediaUrl) return res.status(400).json({ error: 'No media attached' });
+    const m = {
+      id: uid(), chatId, from, type: mtype,
+      text: mtype === 'text' ? String(text).slice(0, 4000) : String(text || '').slice(0, 500),
+      mediaUrl: mediaUrl || '', gift: gift || '',
+      viewOnce: !!viewOnce && (mtype === 'image' || mtype === 'video'),
+      autoReply: false, deletedForEveryone: false,
+      viewedBy: [], readBy: [from], deletedFor: [], createdAt: now(),
+    };
+    await pool.query(
+      `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, deleted_for, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+      [m.id, m.chatId, m.from, m.type, m.text, m.mediaUrl, m.gift, m.viewOnce, false, false, [], [from], [], m.createdAt]);
+    recipients.forEach((r) => io.to(r).emit('message:new', { message: m }));
+    io.to(from).emit('message:sent', { message: m });
+    // ---- admin auto-reply: anyone messaging A4CHAND gets an instant reply ----
+    if (!groupId && recipients[0] === ADMIN_USERNAME && from !== ADMIN_USERNAME) {
+      const s = await getSettings();
+      if (s.autoReply) {
+        const auto = {
+          id: uid(), chatId, from: ADMIN_USERNAME, type: 'text',
+          text: String(s.autoReply).slice(0, 1000),
+          mediaUrl: '', gift: '', viewOnce: false, autoReply: true,
+          deletedForEveryone: false, viewedBy: [], readBy: [ADMIN_USERNAME], deletedFor: [], createdAt: now(),
+        };
+        await pool.query(
+          `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, deleted_for, created_at)
+           VALUES ($1,$2,$3,'text',$4,'','',FALSE,TRUE,FALSE,'{}',$5,'{}',$6)`,
+          [auto.id, auto.chatId, ADMIN_USERNAME, auto.text, [ADMIN_USERNAME], auto.createdAt]);
+        io.to(from).emit('message:new', { message: auto });
+      }
+    }
+    res.status(201).json({ message: m });
+  } catch (e) { next(e); }
+});
+
+// view-once: recipient opens it -> file deleted from the server, sender notified
+app.post('/api/messages/:id/viewed', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM messages WHERE id=$1', [req.params.id]);
+    const m = mapMsg(rows[0]);
+    if (!m) return res.status(404).json({ error: 'Message not found' });
+    if (!m.viewOnce) return res.status(400).json({ error: 'Not a view-once message' });
+    if (m.from === req.user.username) return res.status(400).json({ error: 'Sender cannot open their own view-once message' });
+    if (!m.viewedBy.includes(req.user.username)) {
+      deleteMediaFile(m.mediaUrl);
+      await pool.query(
+        `UPDATE messages SET viewed_by = array_append(viewed_by, $2), media_url='' WHERE id=$1`,
+        [m.id, req.user.username]);
+      io.to(m.from).emit('message:viewed', { id: m.id, by: req.user.username });
+    }
+    const fresh = await pool.query('SELECT * FROM messages WHERE id=$1', [req.params.id]);
+    res.json({ ok: true, message: mapMsg(fresh.rows[0]) });
+  } catch (e) { next(e); }
+});
+
+app.post('/api/messages/:id/delete', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM messages WHERE id=$1', [req.params.id]);
+    const m = mapMsg(rows[0]);
+    if (!m) return res.status(404).json({ error: 'Message not found' });
+    const mode = req.body.mode; // 'me' | 'everyone'
+    const me = req.user.username;
+    if (mode === 'everyone') {
+      if (m.from !== me) return res.status(403).json({ error: 'Only the sender can delete for everyone' });
+      deleteMediaFile(m.mediaUrl);
+      await pool.query(
+        `UPDATE messages SET deleted_for_everyone=TRUE, text='', gift='', media_url='' WHERE id=$1`, [m.id]);
+      let targets;
+      if (m.chatId.startsWith('group:')) {
+        const g = await getGroup(m.chatId.slice(6));
+        targets = g ? g.members : [];
+      } else targets = [otherParty(m.chatId, me)];
+      targets.forEach((t) => io.to(t).emit('message:deleted', { id: m.id, mode: 'everyone' }));
+      const fresh = await pool.query('SELECT * FROM messages WHERE id=$1', [req.params.id]);
+      return res.json({ ok: true, message: mapMsg(fresh.rows[0]) });
+    }
+    await pool.query(
+      `UPDATE messages SET deleted_for = array_append(deleted_for, $2) WHERE id=$1 AND NOT ($2 = ANY(deleted_for))`,
+      [m.id, me]);
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+// ---------- chat list (1:1 + groups) — always fresh from the DB ----------
+app.get('/api/chats', auth, async (req, res, next) => {
+  try {
+    const me = req.user.username;
+    const out = [];
+    const dmRows = await pool.query(
+      `SELECT DISTINCT chat_id FROM messages
+       WHERE chat_id NOT LIKE 'group:%' AND (split_part(chat_id,'|',1)=$1 OR split_part(chat_id,'|',2)=$1)`,
+      [me]);
+    for (const { chat_id } of dmRows.rows) {
+      const peer = otherParty(chat_id, me);
+      const peerUser = await getUser(peer);
+      out.push({ kind: 'dm', chatId: chat_id, peer, user: peerUser ? { ...peerUser, online: !!onlineUsers[peer] } : null });
+    }
+    const { rows: contactRows } = await pool.query('SELECT username FROM contacts WHERE owner=$1', [me]);
+    for (const c of contactRows) {
+      const cid = chatIdFor(me, c.username);
+      if (!out.some((o) => o.chatId === cid)) {
+        const u = await getUser(c.username);
+        out.push({ kind: 'dm', chatId: cid, peer: c.username, user: u ? { ...u, online: !!onlineUsers[c.username] } : null });
+      }
+    }
+    const { rows: gRows } = await pool.query(
+      `SELECT g.* FROM groups g JOIN group_members gm ON gm.group_id=g.id WHERE gm.username=$1`, [me]);
+    for (const g of gRows) {
+      const full = await getGroup(g.id);
+      out.push({ kind: 'group', chatId: 'group:' + g.id, group: { id: g.id, name: g.name, avatarUrl: g.avatar_url || '', members: full.members, communityId: g.community_id } });
+    }
+    for (const c of out) {
+      const { rows } = await pool.query(
+        `SELECT * FROM messages WHERE chat_id=$1 AND NOT ($2 = ANY(deleted_for)) ORDER BY created_at DESC LIMIT 1`,
+        [c.chatId, me]);
+      const last = mapMsg(rows[0]);
+      const unread = await pool.query(
+        `SELECT COUNT(*)::int AS n FROM messages WHERE chat_id=$1 AND sender <> $2 AND NOT ($2 = ANY(read_by)) AND NOT ($2 = ANY(deleted_for))`,
+        [c.chatId, me]);
+      c.lastMessage = last || null;
+      c.unread = unread.rows[0].n;
+      c.updatedAt = last ? last.createdAt : 0;
+    }
+    out.sort((a, b) => b.updatedAt - a.updatedAt);
+    res.json({ chats: out });
+  } catch (e) { next(e); }
+});
+
+// ---------- groups ----------
+app.post('/api/groups', auth, async (req, res, next) => {
+  try {
+    const { name, description, members, communityId } = req.body || {};
+    if (!String(name || '').trim()) return res.status(400).json({ error: 'Group name is required' });
+    const memberSet = new Set([req.user.username]);
+    (Array.isArray(members) ? members : []).forEach((m) => { const u = norm(m); if (u) memberSet.add(u); });
+    const valid = [];
+    for (const u of memberSet) { const usr = await getUser(u); if (usr && !usr.banned) valid.push(u); }
+    const id = uid();
+    await pool.query(
+      `INSERT INTO groups (id, name, description, avatar_url, created_by, community_id, created_at)
+       VALUES ($1,$2,$3,'',$4,$5,$6)`,
+      [id, String(name).trim().slice(0, 60), String(description || '').slice(0, 200), req.user.username, communityId || null, now()]);
+    for (const u of valid) {
+      await pool.query('INSERT INTO group_members (group_id, username, is_admin) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
+        [id, u, u === req.user.username]);
+    }
+    if (communityId) {
+      await pool.query('INSERT INTO community_groups (community_id, group_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [communityId, id]);
+      await pool.query('INSERT INTO community_members (community_id, username) VALUES ($1,$2) ON CONFLICT DO NOTHING', [communityId, req.user.username]);
+    }
+    const g = await getGroup(id);
+    g.members.forEach((m) => io.to(m).emit('group:updated', { group: g }));
+    res.status(201).json({ group: g });
+  } catch (e) { next(e); }
+});
+app.get('/api/groups', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT g.* FROM groups g JOIN group_members gm ON gm.group_id=g.id WHERE gm.username=$1`, [req.user.username]);
+    const list = [];
+    for (const r of rows) list.push(await getGroup(r.id));
+    res.json({ groups: list });
+  } catch (e) { next(e); }
+});
+app.get('/api/groups/:id', auth, async (req, res, next) => {
+  try {
+    const g = await getGroup(req.params.id);
+    if (!g) return res.status(404).json({ error: 'Group not found' });
+    if (!g.members.includes(req.user.username) && req.user.role !== 'admin') return res.status(403).json({ error: 'Not a member' });
+    res.json({ group: g });
+  } catch (e) { next(e); }
+});
+app.patch('/api/groups/:id', auth, async (req, res, next) => {
+  try {
+    const g = await getGroup(req.params.id);
+    if (!g) return res.status(404).json({ error: 'Group not found' });
+    if (!g.admins.includes(req.user.username) && req.user.role !== 'admin') return res.status(403).json({ error: 'Only group admins can edit' });
+    await pool.query(
+      `UPDATE groups SET name = COALESCE(NULLIF($1,''), name), description = COALESCE($2, description), avatar_url = COALESCE($3, avatar_url) WHERE id=$4`,
+      [req.body.name ? String(req.body.name).trim().slice(0, 60) : null,
+       req.body.description !== undefined ? String(req.body.description).slice(0, 200) : null,
+       req.body.avatarUrl !== undefined ? String(req.body.avatarUrl).slice(0, 500) : null, g.id]);
+    const fresh = await getGroup(g.id);
+    fresh.members.forEach((m) => io.to(m).emit('group:updated', { group: fresh }));
+    res.json({ group: fresh });
+  } catch (e) { next(e); }
+});
+app.post('/api/groups/:id/members', auth, async (req, res, next) => {
+  try {
+    const g = await getGroup(req.params.id);
+    if (!g) return res.status(404).json({ error: 'Group not found' });
+    if (!g.admins.includes(req.user.username) && req.user.role !== 'admin') return res.status(403).json({ error: 'Only group admins can add members' });
+    const u = norm(req.body.username);
+    const usr = await getUser(u);
+    if (!usr) return res.status(404).json({ error: 'User not found' });
+    await pool.query('INSERT INTO group_members (group_id, username, is_admin) VALUES ($1,$2,FALSE) ON CONFLICT DO NOTHING', [g.id, u]);
+    const fresh = await getGroup(g.id);
+    io.to(u).emit('group:updated', { group: fresh });
+    res.json({ group: fresh });
+  } catch (e) { next(e); }
+});
+app.delete('/api/groups/:id/members/:username', auth, async (req, res, next) => {
+  try {
+    const g = await getGroup(req.params.id);
+    if (!g) return res.status(404).json({ error: 'Group not found' });
+    const target = norm(req.params.username);
+    const selfLeave = target === req.user.username;
+    if (!selfLeave && !g.admins.includes(req.user.username) && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Only group admins can remove members' });
+    }
+    await pool.query('DELETE FROM group_members WHERE group_id=$1 AND username=$2', [g.id, target]);
+    res.json({ group: await getGroup(g.id) });
+  } catch (e) { next(e); }
+});
+
+// ---------- communities ----------
+app.post('/api/communities', auth, async (req, res, next) => {
+  try {
+    const { name, description } = req.body || {};
+    if (!String(name || '').trim()) return res.status(400).json({ error: 'Community name is required' });
+    const id = uid();
+    await pool.query(
+      `INSERT INTO communities (id, name, description, created_by, created_at) VALUES ($1,$2,$3,$4,$5)`,
+      [id, String(name).trim().slice(0, 60), String(description || '').slice(0, 200), req.user.username, now()]);
+    await pool.query('INSERT INTO community_members (community_id, username) VALUES ($1,$2) ON CONFLICT DO NOTHING', [id, req.user.username]);
+    res.status(201).json({ community: { id, name: String(name).trim(), description: String(description || ''), createdBy: req.user.username, members: [req.user.username], groups: [] } });
+  } catch (e) { next(e); }
+});
+app.get('/api/communities', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT c.* FROM communities c JOIN community_members cm ON cm.community_id=c.id WHERE cm.username=$1`, [req.user.username]);
+    const list = [];
+    for (const r of rows) {
+      const members = await pool.query('SELECT username FROM community_members WHERE community_id=$1', [r.id]);
+      const gids = await pool.query('SELECT group_id FROM community_groups WHERE community_id=$1', [r.id]);
+      const glist = [];
+      for (const g of gids.rows) { const full = await getGroup(g.group_id); if (full) glist.push(full); }
+      list.push({ id: r.id, name: r.name, description: r.description || '', createdBy: r.created_by, members: members.rows.map((x) => x.username), groups: glist });
+    }
+    res.json({ communities: list });
+  } catch (e) { next(e); }
+});
+app.post('/api/communities/:id/members', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM communities WHERE id=$1', [req.params.id]);
+    if (!rows[0]) return res.status(404).json({ error: 'Community not found' });
+    if (rows[0].created_by !== req.user.username && req.user.role !== 'admin') return res.status(403).json({ error: 'Only the community creator can add members' });
+    const u = norm(req.body.username);
+    const usr = await getUser(u);
+    if (!usr) return res.status(404).json({ error: 'User not found' });
+    await pool.query('INSERT INTO community_members (community_id, username) VALUES ($1,$2) ON CONFLICT DO NOTHING', [rows[0].id, u]);
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+app.post('/api/communities/:id/groups', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM communities WHERE id=$1', [req.params.id]);
+    if (!rows[0]) return res.status(404).json({ error: 'Community not found' });
+    if (rows[0].created_by !== req.user.username && req.user.role !== 'admin') return res.status(403).json({ error: 'Only the community creator can add groups' });
+    const g = await getGroup(req.body.groupId);
+    if (!g) return res.status(404).json({ error: 'Group not found' });
+    await pool.query('INSERT INTO community_groups (community_id, group_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [rows[0].id, g.id]);
+    await pool.query('UPDATE groups SET community_id=$1 WHERE id=$2', [rows[0].id, g.id]);
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+// ---------- status (24h expiry) ----------
+app.post('/api/status', auth, async (req, res, next) => {
+  try {
+    const { type, text, mediaUrl } = req.body || {};
+    const stype = ['text', 'image', 'video'].includes(type) ? type : 'text';
+    if (stype === 'text' && !String(text || '').trim()) return res.status(400).json({ error: 'Status text is empty' });
+    if (stype !== 'text' && !mediaUrl) return res.status(400).json({ error: 'No media attached' });
+    const id = uid();
+    const createdAt = now();
+    await pool.query(
+      `INSERT INTO statuses (id, username, type, text, media_url, created_at, expires_at, viewers)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'{}')`,
+      [id, req.user.username, stype, String(text || '').slice(0, 500), mediaUrl || '', createdAt, createdAt + 24 * 60 * 60 * 1000]);
+    const s = { id, user: req.user.username, type: stype, text: String(text || '').slice(0, 500), mediaUrl: mediaUrl || '', createdAt, expiresAt: createdAt + 24 * 60 * 60 * 1000, viewers: [] };
+    // notify my contacts (both directions)
+    const { rows } = await pool.query(
+      `SELECT username AS peer FROM contacts WHERE owner=$1
+       UNION SELECT owner AS peer FROM contacts WHERE username=$1`, [req.user.username]);
+    rows.forEach((r) => io.to(r.peer).emit('status:new', { status: s }));
+    io.to(req.user.username).emit('status:new', { status: s });
+    res.status(201).json({ status: s });
+  } catch (e) { next(e); }
+});
+app.get('/api/status/feed', auth, async (req, res, next) => {
+  try {
+    await pool.query('DELETE FROM statuses WHERE expires_at <= $1', [now()]);
+    const me = req.user.username;
+    const { rows } = await pool.query(
+      `SELECT * FROM statuses WHERE username=$1
+       OR username IN (SELECT username FROM contacts WHERE owner=$1)
+       OR username IN (SELECT owner FROM contacts WHERE username=$1)
+       ORDER BY created_at DESC`, [me]);
+    res.json({ statuses: rows.map(mapStatus) });
+  } catch (e) { next(e); }
+});
+app.post('/api/status/:id/view', auth, async (req, res, next) => {
+  try {
+    const { rowCount } = await pool.query(
+      `UPDATE statuses SET viewers = array_append(viewers, $2) WHERE id=$1 AND NOT ($2 = ANY(viewers))`,
+      [req.params.id, req.user.username]);
+    if (!rowCount) {
+      const { rows } = await pool.query('SELECT * FROM statuses WHERE id=$1', [req.params.id]);
+      if (!rows[0]) return res.status(404).json({ error: 'Status not found' });
+    }
+    const { rows } = await pool.query('SELECT viewers FROM statuses WHERE id=$1', [req.params.id]);
+    res.json({ ok: true, viewers: rows[0] ? rows[0].viewers : [] });
+  } catch (e) { next(e); }
+});
+app.delete('/api/status/:id', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM statuses WHERE id=$1', [req.params.id]);
+    if (!rows[0]) return res.status(404).json({ error: 'Status not found' });
+    if (rows[0].username !== req.user.username && req.user.role !== 'admin') return res.status(403).json({ error: 'Not your status' });
+    deleteMediaFile(rows[0].media_url);
+    await pool.query('DELETE FROM statuses WHERE id=$1', [req.params.id]);
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+// ---------- realtime (Socket.IO) ----------
+io.on('connection', (socket) => {
+  let me = null;
+  socket.on('register', async (username) => {
+    me = norm(username);
+    const u = await getUser(me).catch(() => null);
+    if (!u) return;
+    socket.join(me);
+    onlineUsers[me] = socket.id;
+    await pool.query('UPDATE users SET last_seen=$1 WHERE username=$2', [now(), me]).catch(() => {});
+    socket.broadcast.emit('presence', { username: me, online: true });
+  });
+  socket.on('typing', ({ to, isTyping }) => {
+    if (me && to) io.to(norm(to)).emit('typing', { from: me, isTyping: !!isTyping });
+  });
+  // ---- call signalling (WebRTC) ----
+  socket.on('call:invite', ({ to, kind }) => {
+    if (!me) return;
+    io.to(norm(to)).emit('call:incoming', { from: me, kind: kind === 'video' ? 'video' : 'voice' });
+  });
+  socket.on('call:accept', ({ to }) => { if (me) io.to(norm(to)).emit('call:accepted', { from: me }); });
+  socket.on('call:decline', ({ to }) => { if (me) io.to(norm(to)).emit('call:declined', { from: me }); });
+  socket.on('call:end', ({ to }) => { if (me) io.to(norm(to)).emit('call:ended', { from: me }); });
+  socket.on('call:signal', ({ to, data }) => {
+    if (me && to) io.to(norm(to)).emit('call:signal', { from: me, data });
+  });
+  socket.on('disconnect', async () => {
+    if (me && onlineUsers[me] === socket.id) {
+      delete onlineUsers[me];
+      await pool.query('UPDATE users SET last_seen=$1 WHERE username=$2', [now(), me]).catch(() => {});
+      socket.broadcast.emit('presence', { username: me, online: false });
+    }
+  });
+});
+
+// ---------- errors / SPA fallback ----------
+app.use((err, req, res, next) => {
+  console.error('[error]', err.message);
+  if (err && err.message) return res.status(400).json({ error: err.message });
+  res.status(500).json({ error: 'Server error' });
+});
+app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
+
+// ---------- start ----------
+(async () => {
+  await initDb();
+  server.listen(PORT, () => {
+    console.log(`A4CHAND running on http://localhost:${PORT}`);
+    console.log(`Admin: A4CHAND (temp password: ${ADMIN_TEMP_PASSWORD}) — change it from Settings > Change password`);
+    console.log('New accounts are PENDING until the admin approves them.');
+  });
+})().catch((e) => {
+  console.error('Failed to start:', e);
+  process.exit(1);
+});
