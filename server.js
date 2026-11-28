@@ -377,7 +377,7 @@ app.post('/api/admin/settings', auth, adminOnly, async (req, res, next) => {
 app.get('/api/ai/status', auth, async (req, res, next) => {
   try {
     const g = await getGeminiStatus();
-    res.json({ configured: g.configured, model: g.model });
+    res.json({ configured: g.configured, model: g.model, lastError: g.lastError });
   } catch (e) { next(e); }
 });
 app.get('/api/admin/ai/status', auth, adminOnly, async (req, res, next) => {
@@ -398,8 +398,16 @@ app.post('/api/admin/ai/test', auth, adminOnly, async (req, res, next) => {
       'You are a connectivity test. Reply with exactly the word the user asked for, nothing else.');
     res.json({ ok: true, reply });
   } catch (e) {
-    // Never include the key or provider internals in the error.
-    res.status(502).json({ ok: false, error: 'Gemini test failed: ' + (e.message || 'request failed') + '. Check the key in Google AI Studio — it may be wrong, revoked, or out of free quota.' });
+    // Never include the key or provider internals in the error — but DO
+    // return the real reason + fix, so the admin can act on it.
+    res.status(502).json({
+      ok: false,
+      error: 'Gemini test failed: ' + (e.message || 'request failed'),
+      status: e.status != null ? e.status : null,
+      reason: e.reason || null,
+      detail: e.detail || null,
+      fix: e.fix || 'Check the key in Google AI Studio — it may be wrong, revoked, or out of free quota.',
+    });
   }
 });
 
@@ -553,7 +561,8 @@ async function getGeminiKey() {
 }
 async function getGeminiStatus() {
   const { source } = await getGeminiKey();
-  return { configured: source !== 'none', source, model: GEMINI_MODEL };
+  // lastError is safe to show (status + Google's message + fix, never the key).
+  return { configured: source !== 'none', source, model: GEMINI_MODEL, lastError: lastGeminiError };
 }
 async function saveGeminiKey(key) {
   const k = String(key || '').trim().slice(0, 200);
@@ -566,36 +575,121 @@ async function saveGeminiKey(key) {
      ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, [k]);
   return { configured: true };
 }
+// Last Gemini failure, kept in memory so the app can SHOW the real reason
+// instead of failing silently. Safe to expose: HTTP status + Google's
+// message + the fix — never the key.
+let lastGeminiError = null; // { at, status, reason, message, fix } | null
+async function safeJsonBody(res) {
+  try {
+    const t = await res.text();
+    if (!t) return null;
+    try { return JSON.parse(t); } catch (e) { return { error: { message: t.slice(0, 300) } }; }
+  } catch (e) { return null; }
+}
+// Turn a Gemini HTTP error into a plain-language diagnosis + the fix.
+// Google's most common 403 is SERVICE_DISABLED: the key is fine, but the
+// Generative Language API was never enabled in that Cloud project.
+function diagnoseGeminiError(status, errBody) {
+  const gerr = (errBody && errBody.error) || {};
+  const message = String(gerr.message || '').slice(0, 300);
+  const details = Array.isArray(gerr.details) ? gerr.details : [];
+  const reason = (details[0] && details[0].reason) || gerr.status || '';
+  const lower = message.toLowerCase();
+  if (reason === 'SERVICE_DISABLED' || /has not been used.*before or it is disabled|is disabled/.test(lower)) {
+    return { reason: 'SERVICE_DISABLED', message,
+      fix: 'Generative Language API is OFF in this Google Cloud project. Enable it: open console.cloud.google.com/apis/library/generativelanguage.googleapis.com, click Enable, wait a minute, then tap Test key again.' };
+  }
+  if (status === 400 || reason === 'API_KEY_INVALID' || /api key not valid|api_key_invalid/.test(lower)) {
+    return { reason: reason || 'API_KEY_INVALID', message,
+      fix: 'This API key is wrong, deleted or revoked. In Google AI Studio create a NEW key (Create API key) and paste it in the Admin panel → Save key.' };
+  }
+  if (status === 403) {
+    if (/ip address|ip restriction|referer|referrer|restriction/.test(lower)) {
+      return { reason: 'KEY_RESTRICTED', message,
+        fix: 'This key has IP / website restrictions that block the server. In Google Cloud Console → APIs & Services → Credentials, open the key and remove the restrictions — or make a fresh unrestricted key in AI Studio.' };
+    }
+    return { reason: 'PERMISSION_DENIED', message,
+      fix: 'Gemini refused this key (403). Check in AI Studio that the key belongs to a project with the Generative Language API enabled and that the key has no restrictions. If unsure, create a fresh key in AI Studio.' };
+  }
+  if (status === 429) {
+    return { reason: 'QUOTA_EXCEEDED', message,
+      fix: 'Free Gemini quota is used up for now. Wait a while and try again, or enable billing on the Google Cloud project.' };
+  }
+  if (status === 404) {
+    return { reason: 'MODEL_NOT_FOUND', message,
+      fix: 'This Gemini model is not available for this key/project. The app already retries with gemini-1.5-flash — if that also fails, create a fresh key in AI Studio.' };
+  }
+  return { reason: reason || null, message: message || ('Gemini request failed (' + status + ')'),
+    fix: 'Gemini returned HTTP ' + status + '. Tap Test key again; if it keeps failing, create a fresh key in AI Studio.' };
+}
 // One Gemini call. Returns the reply text, or null when no key is configured.
-// Throws on API failure — the error message carries only the HTTP status.
+// Throws on API failure — the error carries status + reason + detail + fix
+// (never the key), and the failure is recorded in lastGeminiError so the
+// app can show it in Settings / Admin instead of failing silently.
 async function callGemini(userText, systemInstruction) {
   const { key } = await getGeminiKey();
   if (!key) return null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000);
-  try {
-    const res = await fetch(GEMINI_API_BASE_URL + '?key=' + encodeURIComponent(key), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemInstruction || AI_SYSTEM_PROMPT }] },
-        contents: [{ role: 'user', parts: [{ text: userText }] }],
-        generationConfig: { temperature: 0.7, maxOutputTokens: 1024 },
-      }),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const err = new Error('Gemini request failed (' + res.status + ')');
-      err.status = res.status;
-      throw err;
-    }
-    const data = await res.json();
-    const text = (data && data.candidates && data.candidates[0] && data.candidates[0].content
-      && data.candidates[0].content.parts || [])
-      .map((p) => p.text || '').join('').trim();
-    if (!text) throw new Error('Gemini returned an empty reply');
-    return text;
-  } finally { clearTimeout(timer); }
+  const payload = {
+    systemInstruction: { parts: [{ text: systemInstruction || AI_SYSTEM_PROMPT }] },
+    contents: [{ role: 'user', parts: [{ text: userText }] }],
+    generationConfig: { temperature: 0.7, maxOutputTokens: 1024 },
+  };
+  // Candidate endpoints: the configured model first, then gemini-1.5-flash
+  // once if the first model answers 404 (model not available for this key).
+  const urls = [GEMINI_API_BASE_URL];
+  const fallbackUrl = GEMINI_API_BASE_URL.replace('gemini-2.0-flash', 'gemini-1.5-flash');
+  if (fallbackUrl !== GEMINI_API_BASE_URL) urls.push(fallbackUrl);
+  let lastErr = null;
+  for (let i = 0; i < urls.length; i++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      const res = await fetch(urls[i] + '?key=' + encodeURIComponent(key), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const diag = diagnoseGeminiError(res.status, await safeJsonBody(res));
+        const err = new Error('Gemini request failed (' + res.status + ')');
+        err.status = res.status; err.reason = diag.reason; err.detail = diag.message; err.fix = diag.fix;
+        lastErr = err;
+        if (res.status === 404 && i === 0 && urls.length > 1) continue; // try the older model
+        throw err;
+      }
+      const data = await res.json();
+      const text = (data && data.candidates && data.candidates[0] && data.candidates[0].content
+        && data.candidates[0].content.parts || [])
+        .map((p) => p.text || '').join('').trim();
+      if (!text) {
+        const e2 = new Error('Gemini returned an empty reply');
+        e2.status = 200; e2.fix = 'Gemini answered but with no text. Try again or rephrase the message.';
+        throw e2;
+      }
+      lastGeminiError = null;
+      return text;
+    } catch (e) {
+      if (e.name === 'AbortError') {
+        lastErr = Object.assign(new Error('Gemini request timed out (30s)'),
+          { status: 0, fix: 'The Gemini service was slow or unreachable. Check the network and tap Test key again.' });
+        break;
+      }
+      lastErr = e;
+      if (e.status === 404 && i === 0 && urls.length > 1) continue;
+      break;
+    } finally { clearTimeout(timer); }
+  }
+  if (lastErr) {
+    lastGeminiError = {
+      at: now(), status: lastErr.status != null ? lastErr.status : null,
+      reason: lastErr.reason || null,
+      message: String(lastErr.detail || lastErr.message || 'request failed').slice(0, 300),
+      fix: lastErr.fix || null,
+    };
+    throw lastErr;
+  }
+  throw new Error('Gemini request failed');
 }
 // Build the user prompt for an AI-chat message, with attachment / Drive-link
 // context. Files are described by name + type only — the model never receives

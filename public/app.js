@@ -1297,7 +1297,14 @@ async function openAiChat() {
   try {
     const { user } = await api('/api/users/a4chand-ai');
     openChat({ kind: 'dm', chatId: chatIdFor(me.username, 'a4chand-ai'), peer: 'a4chand-ai', user });
-  } catch (err) { toast('❌ ' + err.message); }
+  } catch (err) {
+    // The AI chat must open even if the profile lookup fails (e.g. an older
+    // database without the bot row, or a network hiccup) — open it with a
+    // built-in profile instead of just showing an error and doing nothing.
+    toast('⚠️ AI profile lookup failed (' + err.message + ') — opening the AI chat anyway.');
+    openChat({ kind: 'dm', chatId: chatIdFor(me.username, 'a4chand-ai'), peer: 'a4chand-ai',
+      user: { username: 'a4chand-ai', displayName: 'A4CHAND AI', bio: '✨ Built-in AI assistant', avatarUrl: '/logo.svg', role: 'user', verified: true, approved: true } });
+  }
 }
 const AI_CHIPS = [
   ['✍️ Draft a reply', 'draft a reply: '],
@@ -1316,7 +1323,11 @@ function renderAiChips() {
   el.classList.toggle('hidden', !isAi);
   if (isAi) {
     const hint = aiStatusCache
-      ? `<span class="ai-status-hint">${aiStatusCache.configured ? '✨ Real AI on (Gemini)' : 'Built-in replies — admin can connect Gemini'}</span>`
+      ? (aiStatusCache.configured
+        ? (aiStatusCache.lastError
+          ? `<span class="ai-status-hint">⚠️ Gemini error (${aiStatusCache.lastError.status != null ? aiStatusCache.lastError.status : '?'}${aiStatusCache.lastError.reason ? ' • ' + aiStatusCache.lastError.reason : ''}) — built-in replies for now, see Settings for the fix</span>`
+          : '<span class="ai-status-hint">✨ Real AI on (Gemini)</span>')
+        : '<span class="ai-status-hint">Built-in replies — admin can connect Gemini</span>')
       : '';
     el.innerHTML = hint + AI_CHIPS.map(([label, prompt]) => `<button class="ai-chip" onclick="sendAiPrompt('${prompt.replace(/'/g, '')}')">${label}</button>`).join('');
   }
@@ -1593,12 +1604,26 @@ async function loadAiStatus() {
   if (line) {
     line.textContent = aiStatusCache
       ? (aiStatusCache.configured
-        ? '✅ Real AI is connected (Google Gemini) — A4CHAND AI gives full AI answers.'
+        ? (aiStatusCache.lastError
+          ? '⚠️ Gemini key is set, but the last AI call failed (' + (aiStatusCache.lastError.status != null ? aiStatusCache.lastError.status : '?') + (aiStatusCache.lastError.reason ? ' • ' + aiStatusCache.lastError.reason : '') + '): ' + (aiStatusCache.lastError.message || '') + (aiStatusCache.lastError.fix ? ' Fix: ' + aiStatusCache.lastError.fix : '')
+          : '✅ Real AI is connected (Google Gemini) — A4CHAND AI gives full AI answers.')
         : 'ℹ️ Built-in replies for now — the admin can connect a free Gemini key in the Admin panel.')
       : '';
   }
   renderAiChips();
   return aiStatusCache;
+}
+// Refresh just the AI status line inside the Admin panel (without
+// re-rendering the whole panel, which would wipe the message just shown).
+async function refreshAdminAiStatus() {
+  try {
+    const s = await api('/api/admin/ai/status');
+    const el = $('admin-ai-status');
+    if (el) {
+      el.textContent = 'Status: ' + (s.configured ? '✅ Connected — Gemini ' + s.model + ' (key source: ' + s.source + ')' : '⚪ Not connected — A4CHAND AI uses built-in replies')
+        + (s.lastError ? ' — ⚠️ last error: ' + (s.lastError.message || s.lastError.reason || '') : '');
+    }
+  } catch (e) {}
 }
 // The shared Gemini key is admin-only and lives on the server. Non-admins
 // see an explanation instead of a key field that does nothing.
@@ -1627,7 +1652,9 @@ async function testAiKey() {
   msg.classList.remove('hidden');
   try {
     const d = await api('/api/admin/ai/test', { method: 'POST', body: '{}' });
-    msg.textContent = d.ok ? '✅ Gemini works! Test reply: ' + d.reply : '❌ ' + (d.error || 'Test failed');
+    msg.textContent = d.ok
+      ? '✅ Gemini works! Test reply: ' + d.reply
+      : '❌ ' + (d.error || 'Test failed') + (d.fix ? ' Fix: ' + d.fix : '');
     if (d.ok) playSound('success');
   } catch (err) { msg.textContent = '❌ ' + err.message; }
 }
@@ -1661,15 +1688,23 @@ async function loadAdmin() {
   const box = $('admin-list');
   box.innerHTML = '<p class="hint">Loading…</p>';
   try {
-    const [pending, all, settings, aiStatus] = await Promise.all([
+    // allSettled on purpose: one failing call (e.g. the AI status) must
+    // never blank the whole admin panel — every section that loaded still
+    // renders, and the failed one shows its own error.
+    const results = await Promise.allSettled([
       api('/api/admin/users?status=pending'),
       api('/api/admin/users'),
       api('/api/admin/settings'),
       api('/api/admin/ai/status'),
     ]);
-    const pend = pending.users || [];
-    const users = all.users || [];
-    box.innerHTML = `
+    const ok = (i) => (results[i].status === 'fulfilled' ? results[i].value : null);
+    const failMsg = (i) => (results[i].status === 'rejected' ? ((results[i].reason && results[i].reason.message) || 'failed') : null);
+    const pend = (ok(0) && ok(0).users) || [];
+    const users = (ok(1) && ok(1).users) || [];
+    const settings = (ok(2) && ok(2).settings) || { autoReply: '', welcomeMessage: '' };
+    const aiStatus = ok(3) || { configured: false, source: 'unknown', model: 'gemini-2.0-flash', lastError: null };
+    const failed = [0, 1, 2, 3].filter((i) => failMsg(i)).map((i) => ['pending users', 'all users', 'settings', 'AI status'][i] + ': ' + failMsg(i));
+    box.innerHTML = (failed.length ? '<p class="error">⚠️ Some admin data failed to load — ' + esc(failed.join('; ')) + '. The sections below still work.</p>' : '') + `
       <div class="admin-section"><h4>⏳ Pending approvals (${pend.length})</h4>
         ${pend.length ? pend.map((u) => `
           <div class="admin-user"><img src="${avatarFor(u)}" class="avatar" style="width:36px;height:36px">
@@ -1680,7 +1715,8 @@ async function loadAdmin() {
           </div>`).join('') : '<p class="hint">No pending accounts. New signups will appear here.</p>'}
       </div>
       <div class="admin-section"><h4>✨ A4CHAND AI — Real AI (Google Gemini)</h4>
-        <p class="hint">Status: ${aiStatus.configured ? '✅ Connected — Gemini ' + esc(aiStatus.model) + ' (key source: ' + esc(aiStatus.source) + ')' : '⚪ Not connected — A4CHAND AI uses built-in replies'}</p>
+        <p class="hint" id="admin-ai-status">Status: ${aiStatus.configured ? '✅ Connected — Gemini ' + esc(aiStatus.model) + ' (key source: ' + esc(aiStatus.source) + ')' : '⚪ Not connected — A4CHAND AI uses built-in replies'}</p>
+        ${aiStatus.lastError ? `<p class="error">⚠️ Last Gemini error (${aiStatus.lastError.status != null ? aiStatus.lastError.status : '?'}${aiStatus.lastError.reason ? ' • ' + esc(aiStatus.lastError.reason) : ''}): ${esc(aiStatus.lastError.message || '')}<br>${aiStatus.lastError.fix ? 'Fix: ' + esc(aiStatus.lastError.fix) : ''}</p>` : ''}
         <input id="admin-gemini-key" type="password" placeholder="Paste Gemini API key (free from Google AI Studio)" autocomplete="off" style="width:100%;padding:9px;border:1px solid var(--line);border-radius:9px">
         <div class="row"><button class="btn-primary small" onclick="saveGeminiKey()">Save key</button>
         <button class="btn-ghost" onclick="testGeminiKey()">Test key</button>
@@ -1689,9 +1725,9 @@ async function loadAdmin() {
         <div id="admin-ai-msg" class="ok hidden"></div>
       </div>
       <div class="admin-section"><h4>🤖 Auto-reply (sent when anyone messages you)</h4>
-        <textarea id="admin-autoreply" rows="3" style="width:100%;padding:9px;border:1px solid var(--line);border-radius:9px">${esc(settings.settings.autoReply || '')}</textarea>
+        <textarea id="admin-autoreply" rows="3" style="width:100%;padding:9px;border:1px solid var(--line);border-radius:9px">${esc(settings.autoReply || '')}</textarea>
         <h4 style="margin-top:10px">👋 Welcome message (sent automatically when you approve a new user)</h4>
-        <textarea id="admin-welcome" rows="3" style="width:100%;padding:9px;border:1px solid var(--line);border-radius:9px">${esc(settings.settings.welcomeMessage || '')}</textarea>
+        <textarea id="admin-welcome" rows="3" style="width:100%;padding:9px;border:1px solid var(--line);border-radius:9px">${esc(settings.welcomeMessage || '')}</textarea>
         <button class="btn-primary small" onclick="saveAutoReply()">Save auto-reply + welcome message</button>
       </div>
       <div class="admin-section"><h4>👥 All users (${users.length})</h4>
@@ -1744,7 +1780,7 @@ async function saveGeminiKey() {
     msg.classList.remove('hidden');
     $('admin-gemini-key').value = '';
     playSound('success');
-    loadAdmin();
+    refreshAdminAiStatus();
   } catch (err) { toast('❌ ' + err.message); }
 }
 async function testGeminiKey() {
@@ -1753,8 +1789,11 @@ async function testGeminiKey() {
   msg.classList.remove('hidden');
   try {
     const d = await api('/api/admin/ai/test', { method: 'POST', body: '{}' });
-    msg.textContent = d.ok ? '✅ Gemini works! Test reply: ' + d.reply : '❌ ' + (d.error || 'Test failed');
+    msg.textContent = d.ok
+      ? '✅ Gemini works! Test reply: ' + d.reply
+      : '❌ ' + (d.error || 'Test failed') + (d.fix ? ' Fix: ' + d.fix : '');
     if (d.ok) playSound('success');
+    refreshAdminAiStatus();
   } catch (err) { msg.textContent = '❌ ' + err.message; }
 }
 async function clearGeminiKey() {
@@ -1762,7 +1801,7 @@ async function clearGeminiKey() {
     await api('/api/admin/ai/key', { method: 'POST', body: JSON.stringify({ geminiApiKey: '' }) });
     aiStatusCache = null; await loadAiStatus();
     toast('✅ Gemini key removed — built-in AI still works');
-    loadAdmin();
+    refreshAdminAiStatus();
   } catch (err) { toast('❌ ' + err.message); }
 }
 async function saveAutoReply() {

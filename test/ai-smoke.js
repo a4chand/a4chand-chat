@@ -36,6 +36,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // ---- local mock Gemini: records every request, answers canned text ----
   const seen = []; // { url, body }
   let mockUp = true;
+  let mockOverride = null; // (rq, rs, body) => true when it answered
   const mock = http.createServer((rq, rs) => {
     let buf = '';
     rq.on('data', (c) => { buf += c; });
@@ -43,6 +44,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       let body = {};
       try { body = JSON.parse(buf || '{}'); } catch (e) {}
       seen.push({ url: rq.url, body });
+      if (mockOverride && mockOverride(rq, rs, body)) return;
       if (!mockUp) { rs.writeHead(500, { 'Content-Type': 'application/json' }); rs.end(JSON.stringify({ error: { message: 'mock down' } })); return; }
       rs.writeHead(200, { 'Content-Type': 'application/json' });
       rs.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: MOCK_REPLY }] } }] }));
@@ -176,6 +178,47 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const fb = (r.data.messages || []).filter((m) => m.from === 'a4chand-ai').pop();
     check('Gemini down: AI falls back to built-in reply (no crash, no empty reply)',
       !!fb && /A4CHAND AI/.test(fb.text) && fb.text !== MOCK_REPLY, JSON.stringify(fb && fb.text.slice(0, 120)));
+    mockUp = true;
+
+    // ---- Gemini 403 SERVICE_DISABLED -> test endpoint surfaces reason + fix ----
+    mockOverride = (rq, rs) => {
+      rs.writeHead(403, { 'Content-Type': 'application/json' });
+      rs.end(JSON.stringify({ error: { code: 403, message: 'Generative Language API has not been used in project 790603621035 before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/generativelanguage.googleapis.com/overview?project=790603621035', status: 'PERMISSION_DENIED', details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'SERVICE_DISABLED', domain: 'googleapis.com' }] } }));
+      return true;
+    };
+    r = await req('/api/admin/ai/test', { method: 'POST', body: '{}' }, adminTok);
+    check('Gemini 403 SERVICE_DISABLED: test returns 502 with reason + fix (not just a bare status)',
+      r.status === 502 && r.data.ok === false && r.data.reason === 'SERVICE_DISABLED' && /Enable/i.test(r.data.fix || '') && /generativelanguage/.test(r.data.fix || ''), JSON.stringify(r.data));
+    check('403 diagnosis never contains the key', !JSON.stringify(r.data).includes(MOCK_KEY));
+    r = await req('/api/admin/ai/status', {}, adminTok);
+    check('AI status carries lastError with the 403 reason',
+      r.ok && r.data.lastError && r.data.lastError.reason === 'SERVICE_DISABLED' && r.data.lastError.status === 403, JSON.stringify(r.data));
+    r = await req('/api/messages', { method: 'POST', body: JSON.stringify({ to: 'a4chand-ai', type: 'text', text: 'Salam AI 403 check' }) }, userTok);
+    await sleep(300);
+    r = await req('/api/messages/a4chand-ai%7Caimock', {}, userTok);
+    const fb403 = (r.data.messages || []).filter((m) => m.from === 'a4chand-ai').pop();
+    check('Gemini 403: AI falls back to built-in reply (no crash)',
+      !!fb403 && /A4CHAND AI/.test(fb403.text) && fb403.text !== MOCK_REPLY, JSON.stringify(fb403 && fb403.text.slice(0, 120)));
+    mockOverride = null;
+
+    // ---- 404 on gemini-2.0-flash -> retries gemini-1.5-flash once ----
+    mockOverride = (rq, rs) => {
+      if (String(rq.url).includes('gemini-1.5-flash')) {
+        rs.writeHead(200, { 'Content-Type': 'application/json' });
+        rs.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: MOCK_REPLY }] } }] }));
+      } else {
+        rs.writeHead(404, { 'Content-Type': 'application/json' });
+        rs.end(JSON.stringify({ error: { code: 404, message: 'models/gemini-2.0-flash is not found for API version v1beta', status: 'NOT_FOUND' } }));
+      }
+      return true;
+    };
+    r = await req('/api/admin/ai/test', { method: 'POST', body: '{}' }, adminTok);
+    check('Gemini 404 on gemini-2.0-flash: test succeeds via gemini-1.5-flash fallback',
+      r.ok && r.data.ok === true && r.data.reply === MOCK_REPLY, JSON.stringify(r.data));
+    mockOverride = null;
+    r = await req('/api/admin/ai/status', {}, adminTok);
+    check('after a successful call, lastError is cleared',
+      r.ok && !r.data.lastError, JSON.stringify(r.data));
   } catch (e) {
     console.error('AI SMOKE CRASH:', e);
     fail++;

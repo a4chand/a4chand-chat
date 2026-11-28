@@ -93,6 +93,29 @@ name/logo/icon):
 - **Get a free key:** Google AI Studio (aistudio.google.com) → Create API
   key → paste it in the Admin panel → Test (the test calls Gemini with “hi”).
 
+### AI troubleshooting — Gemini 403 (2026-11-28 fix)
+- **Symptom seen live:** `/api/ai/status` said `configured: true`, but Admin
+  → Test key returned 502 “Gemini request failed (403)” and AI chats fell
+  back to the built-in replies. The old code threw away Google's error body,
+  so only the bare `403` was visible — and the Admin panel used one
+  `Promise.all`, so a single failing call could blank the whole panel.
+- **What the fix does:** the server now reads Google's error JSON and returns
+  the real reason + the fix (`reason` / `fix` on the Test endpoint, and
+  `lastError` on `/api/ai/status` + `/api/admin/ai/status`, shown in Settings
+  and in the Admin panel). The AI chat now always opens — even if the bot
+  profile lookup fails, it opens with a built-in profile — and the Admin
+  panel renders every section that loaded (`Promise.allSettled`). If the
+  model answers 404, the server retries once with `gemini-1.5-flash`.
+- **Most likely cause of a 403:** `SERVICE_DISABLED` — the key is fine, but
+  the **Generative Language API is OFF** in that Google Cloud project.
+  One-click fix: open
+  `console.cloud.google.com/apis/library/generativelanguage.googleapis.com`,
+  click **Enable**, wait a minute, then Admin → Test key again.
+  Other 403s: a restricted key (remove IP/website restrictions in Cloud
+  Console → Credentials) or a wrong/revoked key (make a fresh one in AI
+  Studio). A Gemini **Pro subscription does not give API access** — the API
+  key is separate, from AI Studio.
+
 ## V3.1 (2026-11-28) — theme, A4CHAND AI, notification actions, sigma logo
 - **Theme** — proper Light (white, as in the screenshots) and Dark modes, plus
   System default. Pick in Settings or the 3-dot menu; the choice is stored
@@ -166,7 +189,7 @@ checks the admin auto-reply + welcome message (default and custom), both
 delete modes, a group, a community, a status, a second-session (cross-device)
 login, and a call-signalling handshake, plus the v3.2 Gemini admin guards,
 masked AI status, no-key-leak checks and built-in fallback. Last run:
-**86/86 passed** (plus **23/23** in the mock-Gemini AI suite, `npm run test:ai`).
+**86/86 passed** (plus **29/29** in the mock-Gemini AI suite, `npm run test:ai`).
 It uses a throwaway local database state — reset with:
 `TRUNCATE users, sessions, contacts, messages, groups, group_members,
 communities, community_members, community_groups, statuses, app_settings CASCADE;`
