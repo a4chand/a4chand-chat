@@ -10,7 +10,10 @@ let chats = [], contacts = [], myGroups = [], myCommunities = [], statusFeed = [
 let activeChat = null;     // { chatId, kind: 'dm'|'group', peer?, group? }
 let activeMessages = [];
 let typingTimer = null;
-let notifOn = true;
+let notifOn = localStorage.getItem('a4chand_notif') !== 'off';
+let presenceMap = {}; // username -> {online, lastSeen}
+let pendingMedia = null; // {file, kind, objectUrl, blob}
+let lastUnread = 0;
 
 /* ================= sounds (WebAudio, built-in, no files) ================= */
 let audioCtx = null;
@@ -64,7 +67,7 @@ function avatarFor(u) {
   if (u && u.avatarUrl) return u.avatarUrl;
   const letter = ((u && (u.displayName || u.username)) || '?')[0].toUpperCase();
   return 'data:image/svg+xml,' + encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" rx="48" fill="#6d28d9"/><text x="48" y="64" font-size="46" text-anchor="middle" fill="#fff" font-family="Arial" font-weight="bold">${letter}</text></svg>`);
+    `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0d9488"/><stop offset="1" stop-color="#0f2a3d"/></linearGradient></defs><rect width="96" height="96" rx="48" fill="url(#g)"/><text x="48" y="64" font-size="46" text-anchor="middle" fill="#fff" font-family="Arial" font-weight="bold">${letter}</text></svg>`);
 }
 // blue verified tick for the official admin
 const tick = (u) => (u && (u.verified || u.role === 'admin')) ? ' <span class="verified-tick" title="Verified — official A4CHAND admin">✔</span>' : '';
@@ -95,15 +98,54 @@ function showError(msg) {
 function notify(title, body, onclick) {
   toast(title + ': ' + body, onclick);
   if (!notifOn) return;
-  if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  // Service-worker notification survives backgrounding; plain Notification does not.
+  const payload = { type: 'notify', title, body, tag: 'a4chand-' + Date.now(), url: '/' };
+  if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+    navigator.serviceWorker.controller.postMessage(payload);
+  } else if (navigator.serviceWorker) {
+    navigator.serviceWorker.ready.then((reg) => reg.showNotification(title, { body, icon: '/logo.svg', badge: '/logo.svg', tag: payload.tag, vibrate: [200, 100, 200] })).catch(() => {});
+  } else if (document.hidden) {
     try { const n = new Notification(title, { body, icon: '/logo.svg' }); if (onclick) n.onclick = () => { window.focus(); onclick(); n.close(); }; } catch (e) {}
   }
 }
+async function testNotification() {
+  if (!('Notification' in window)) { toast('Browser notifications are not supported here.'); return; }
+  if (Notification.permission !== 'granted') await Notification.requestPermission();
+  notify('A4CHAND', 'Test notification — if you saw this banner, notifications work on this device.');
+}
+function setNotifPref(on) { notifOn = !!on; localStorage.setItem('a4chand_notif', notifOn ? 'on' : 'off'); toast(notifOn ? 'Notifications ON' : 'Notifications OFF'); }
+function setDarkMode(on) {
+  document.body.classList.toggle('dark', !!on);
+  localStorage.setItem('a4chand_dark', on ? 'on' : 'off');
+}
+async function registerPush() {
+  // Store a Web Push subscription if the browser offers one; server returns
+  // pushConfigured:false until VAPID/FCM keys exist (see README).
+  try {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify({ subscription: sub.toJSON() }) }).catch(() => {});
+  } catch (e) {}
+}
+// Background polling: when the tab/app is hidden the socket can drop; poll
+// unread count every 20s and fire a real system notification on new mail.
+setInterval(async () => {
+  if (!token || !me || !document.hidden) return;
+  try {
+    const d = await api('/api/notifications/unread');
+    if (d.unread > lastUnread && lastUnread >= 0) {
+      notify('A4CHAND', 'You have ' + d.unread + ' unread message' + (d.unread > 1 ? 's' : '') + ' — tap to open.', () => switchTab('chats'));
+      playSound('receive');
+    }
+    lastUnread = d.unread;
+  } catch (e) {}
+}, 20000);
 function toggleNotifs() {
   if (!('Notification' in window)) { toast('Browser notifications are not supported here.'); return; }
   if (Notification.permission === 'granted') {
-    notifOn = !notifOn;
-    toast(notifOn ? 'Notifications turned ON' : 'Notifications turned OFF (in-app toasts still show)');
+    setNotifPref(!notifOn);
   } else {
     Notification.requestPermission().then((p) => {
       notifOn = p === 'granted';
@@ -168,6 +210,11 @@ async function enterApp(user) {
   const st = $('sound-toggle'); if (st) st.checked = soundEnabled;
   if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+  if (localStorage.getItem('a4chand_dark') === 'on') { document.body.classList.add('dark'); const dt = $('dark-toggle'); if (dt) dt.checked = true; }
+  const nt = $('notif-toggle'); if (nt) nt.checked = notifOn;
+  if (me.role === 'admin') { const ma = $('menu-admin'); if (ma) ma.classList.remove('hidden'); }
+  registerPush();
+  api('/api/notifications/unread').then((d) => { lastUnread = d.unread || 0; }).catch(() => {});
   connectSocket();
   await loadAll();
   playSound('success');
@@ -198,7 +245,31 @@ function connectSocket() {
       $('typing-ind').classList.toggle('hidden', !isTyping);
     }
   });
-  socket.on('presence', () => { loadChats(); if (activeChat) renderChatHeader(); });
+  socket.on('presence', ({ username, online, lastSeen }) => {
+    presenceMap[username] = { online: !!online, lastSeen: lastSeen || Date.now() };
+    // Instant, no refresh: update list + header + contact rows in place.
+    updatePresenceUI(username);
+  });
+  socket.on('message:delivered', ({ chatId, messageId }) => {
+    // Sender side: my message just reached the recipient's device (2 grey ticks).
+    activeMessages.forEach((m) => {
+      if (messageId && m.id !== messageId) return;
+      if (chatId && m.chatId !== chatId) return;
+      const peer = activeChat && activeChat.kind === 'dm' ? activeChat.peer : null;
+      if (peer && !(m.deliveredTo || []).includes(peer)) m.deliveredTo = [...(m.deliveredTo || []), peer];
+    });
+    renderMessages(); loadChats();
+  });
+  socket.on('message:read', ({ chatId }) => {
+    activeMessages.forEach((m) => {
+      if (m.chatId !== chatId) return;
+      const peer = activeChat && activeChat.kind === 'dm' ? activeChat.peer : null;
+      if (peer && !(m.readBy || []).includes(peer)) m.readBy = [...(m.readBy || []), peer];
+    });
+    renderMessages(); loadChats();
+  });
+  socket.on('call:ringing', () => { $('call-status').textContent = '📞 Ringing…'; });
+  socket.on('call:unavailable', () => { toast('📵 That person is offline — call could not connect.'); endCallCleanup(); });
   socket.on('status:new', () => loadStatusFeed());
   socket.on('group:updated', () => { loadGroups(); loadChats(); });
   socket.on('approved', () => toast('✅ Your account was approved by A4CHAND — you can log in now!'));
@@ -209,6 +280,20 @@ function connectSocket() {
   socket.on('call:declined', () => { toast('📵 Call declined'); endCallCleanup(); });
   socket.on('call:ended', () => { toast('📵 Call ended'); endCallCleanup(); });
   socket.on('call:signal', ({ from, data }) => onCallSignal(from, data));
+}
+function updatePresenceUI(username) {
+  const pres = presenceMap[username];
+  if (!pres) return;
+  // chat list rows carry data-peer; refresh them cheaply without losing scroll
+  document.querySelectorAll('[data-peer="' + username + '"]').forEach((el) => {
+    const sub = el.querySelector('.li-sub');
+    if (sub) sub.textContent = pres.online ? '🟢 online' : 'last seen ' + dateStr(pres.lastSeen);
+  });
+  if (activeChat && activeChat.kind === 'dm' && activeChat.peer === username) {
+    if (activeChat.user) { activeChat.user.online = pres.online; activeChat.user.lastSeen = pres.lastSeen; }
+    renderChatHeader();
+  }
+  loadChats();
 }
 function onIncomingMessage(m) {
   const isActive = activeChat && activeChat.chatId === m.chatId;
@@ -224,6 +309,31 @@ function onIncomingMessage(m) {
     notify('💬 ' + senderName, preview.slice(0, 80), () => openChatById(m.chatId));
   }
   loadChats();
+}
+
+/* ================= 3-dot menu ================= */
+function toggleMenu(e) {
+  e.stopPropagation();
+  $('main-menu').classList.toggle('hidden');
+  playSound('tap');
+}
+document.addEventListener('click', (e) => {
+  const m = $('main-menu');
+  if (m && !m.classList.contains('hidden') && !e.target.closest('.menu-wrap')) m.classList.add('hidden');
+});
+function menuGo(what) {
+  $('main-menu').classList.add('hidden');
+  if (what === 'logout') { doLogout(); return; }
+  if (what === 'newgroup') { openGroupComposer(); return; }
+  if (what === 'admin') { switchTab('admin'); return; }
+  switchTab('settings');
+  if (what === 'profile') setTimeout(() => { const el = $('set-display'); if (el) el.focus(); }, 150);
+}
+function closeChat() {
+  activeChat = null;
+  document.body.classList.remove('chat-open');
+  $('chat-view').classList.add('hidden');
+  $('empty-state').classList.remove('hidden');
 }
 
 /* ================= tabs ================= */
@@ -305,7 +415,7 @@ async function loadChats() {
     const isGroup = c.kind === 'group';
     const name = isGroup ? c.group.name : displayNameOf(c.user, savedNameFor(c.peer));
     const sub = lastPreview(c.lastMessage);
-    return `<div class="list-item ${activeChat && activeChat.chatId === c.chatId ? 'active' : ''}" onclick="openChatById('${esc(c.chatId)}')">
+    return `<div class="list-item ${activeChat && activeChat.chatId === c.chatId ? 'active' : ''}" data-peer="${esc(c.peer || '')}" onclick="openChatById('${esc(c.chatId)}')">
       <img src="${isGroup ? (c.group.avatarUrl || defaultGroupAvatar(c.group.name)) : avatarFor(c.user)}" class="avatar">
       <div class="li-body"><div class="li-name">${isGroup ? '👥 ' + esc(name) : esc(name) + tick(c.user) + adminTag(c.user)}</div>
       <div class="li-sub">${esc(sub)}</div></div>
@@ -321,7 +431,7 @@ function savedNameFor(username) {
 function defaultGroupAvatar(name) {
   const letter = (name || 'G')[0].toUpperCase();
   return 'data:image/svg+xml,' + encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" rx="48" fill="#0d9488"/><text x="48" y="64" font-size="46" text-anchor="middle" fill="#fff" font-family="Arial" font-weight="bold">${letter}</text></svg>`);
+    `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0d9488"/><stop offset="1" stop-color="#0f2a3d"/></linearGradient></defs><rect width="96" height="96" rx="48" fill="url(#g)"/><text x="48" y="64" font-size="46" text-anchor="middle" fill="#fff" font-family="Arial" font-weight="bold">${letter}</text></svg>`);
 }
 function lastPreview(m) {
   if (!m) return 'Say hi 👋';
@@ -344,6 +454,7 @@ async function openChatById(chatId) {
 }
 function openChat(chat) {
   activeChat = chat;
+  document.body.classList.add('chat-open');
   $('empty-state').classList.add('hidden');
   $('chat-view').classList.remove('hidden');
   renderChatHeader();
@@ -392,15 +503,29 @@ function renderMessages() {
     return `<div class="msg ${mine ? 'me' : 'them'}">
       ${senderName ? `<div class="sender">${senderName}</div>` : ''}
       ${body}
-      <div class="meta">${timeStr(m.createdAt)}${mine ? ' ✓✓' : ''}${m.autoReply ? ' • auto-reply' : ''}</div>
+      <div class="meta">${timeStr(m.createdAt)}${mine ? tickHtml(m) : ''}${m.autoReply ? ' • auto-reply' : ''}${m.quality ? ' • ' + esc(m.quality) : ''}${m.muted ? ' • 🔇 muted' : ''}</div>
       <button class="del-btn" onclick="askDelete('${m.id}', ${mine})">🗑 Delete</button>
     </div>`;
   }).join('');
   box.scrollTop = box.scrollHeight;
 }
+function tickHtml(m) {
+  // 1 grey tick = sent (recipient offline), 2 grey = delivered, 2 blue = seen.
+  if (activeChat && activeChat.kind === 'group') {
+    const others = (activeChat.group.members || []).filter((x) => x !== me.username);
+    const seen = others.some((o) => (m.readBy || []).includes(o));
+    const del = others.some((o) => (m.deliveredTo || []).includes(o));
+    return seen ? ' <span class="ticks seen">✓✓</span>' : del ? ' <span class="ticks">✓✓</span>' : ' <span class="ticks">✓</span>';
+  }
+  const peer = activeChat ? activeChat.peer : null;
+  if (!peer) return ' <span class="ticks">✓</span>';
+  if ((m.readBy || []).includes(peer)) return ' <span class="ticks seen">✓✓</span>';
+  if ((m.deliveredTo || []).includes(peer)) return ' <span class="ticks">✓✓</span>';
+  return ' <span class="ticks">✓</span>';
+}
 function mediaHtml(m) {
   if (m.type === 'image') return `<img class="chat-media" src="${esc(m.mediaUrl)}" alt="image">`;
-  if (m.type === 'video') return `<video class="chat-media" src="${esc(m.mediaUrl)}" controls preload="metadata"></video>`;
+  if (m.type === 'video') return `<video class="chat-media" src="${esc(m.mediaUrl)}" controls preload="metadata"${m.muted ? ' muted' : ''}></video>`;
   return '';
 }
 async function openViewOnce(id) {
@@ -440,11 +565,50 @@ async function sendMessage(payload) {
     loadChats();
   } catch (err) { toast('❌ ' + err.message); }
 }
-async function sendMedia(e) {
+function fmtDur(sec) { sec = Math.round(sec || 0); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
+function onFilePicked(e) {
   const file = e.target.files[0];
   e.target.value = '';
   if (!file || !activeChat) return;
+  openMediaSheet(file);
+}
+function openMediaSheet(file) {
   const kind = file.type.startsWith('image/') ? 'image' : 'video';
+  pendingMedia = { file, kind, objectUrl: URL.createObjectURL(file) };
+  $('sheet-caption').value = '';
+  $('sheet-once').checked = $('view-once').checked;
+  $('sheet-size').textContent = (file.size / 1048576).toFixed(1) + ' MB • ' + file.name;
+  const v = $('sheet-video'), img = $('sheet-image');
+  if (kind === 'video') {
+    v.classList.remove('hidden'); img.classList.add('hidden');
+    v.src = pendingMedia.objectUrl;
+    v.onloadedmetadata = () => { $('sheet-duration').textContent = fmtDur(v.duration); };
+    $('sheet-duration').textContent = '…';
+  } else {
+    v.classList.add('hidden'); img.classList.remove('hidden');
+    img.src = pendingMedia.objectUrl;
+    $('sheet-duration').textContent = 'Photo';
+  }
+  $('video-sheet').classList.remove('hidden');
+  playSound('open');
+}
+function closeVideoSheet() {
+  $('video-sheet').classList.add('hidden');
+  if (pendingMedia) { URL.revokeObjectURL(pendingMedia.objectUrl); pendingMedia = null; }
+}
+async function confirmSendMedia() {
+  if (!pendingMedia || !activeChat) return;
+  const { file, kind } = pendingMedia;
+  const caption = $('sheet-caption').value.trim();
+  const quality = $('sheet-quality').value;
+  const muted = $('sheet-audio').value === 'mute';
+  const viewOnce = $('sheet-once').checked;
+  closeVideoSheet();
+  await sendMedia(file, kind, { caption, quality, muted, viewOnce });
+}
+async function sendMedia(file, kind, opts) {
+  if (!file || !activeChat) return;
+  opts = opts || {};
   const fd = new FormData();
   fd.append('file', file);
   try {
@@ -452,7 +616,7 @@ async function sendMedia(e) {
     const res = await fetch('/api/upload', { method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: fd });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || 'Upload failed');
-    await sendMessage({ type: kind, mediaUrl: d.url, viewOnce: $('view-once').checked });
+    await sendMessage({ type: kind, mediaUrl: d.url, text: opts.caption || '', viewOnce: opts.viewOnce !== undefined ? opts.viewOnce : $('view-once').checked, quality: opts.quality || '', muted: !!opts.muted });
     $('view-once').checked = false;
   } catch (err) { toast('❌ ' + err.message); }
 }
@@ -511,6 +675,46 @@ async function addGroupMember() {
     playSound('success'); toast('✅ ' + username + ' added to the group');
     renderChatHeader(); showChatInfo(); loadGroups();
   } catch (err) { toast('❌ ' + err.message); }
+}
+
+/* ================= in-app camera recorder ================= */
+let camStream = null, camRecorder = null, camChunks = [], camRecording = false;
+async function openCameraRecorder() {
+  if (!activeChat) { toast('Open a chat first, then record.'); return; }
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+  } catch (e) { toast('❌ Cannot open camera: ' + e.message); return; }
+  $('cam-preview').srcObject = camStream;
+  $('camera-modal').classList.remove('hidden');
+  $('cam-status').textContent = 'Camera preview. Tap Record, then Stop to send.';
+  $('cam-record-btn').textContent = '● Record';
+  camRecording = false;
+}
+function toggleRecording() {
+  if (!camRecording) {
+    camChunks = [];
+    try { camRecorder = new MediaRecorder(camStream, { mimeType: 'video/webm' }); }
+    catch (e) { camRecorder = new MediaRecorder(camStream); }
+    camRecorder.ondataavailable = (e) => { if (e.data && e.data.size) camChunks.push(e.data); };
+    camRecorder.onstop = () => {
+      const blob = new Blob(camChunks, { type: 'video/webm' });
+      closeCamera();
+      openMediaSheet(new File([blob], 'camera-recording.webm', { type: 'video/webm' }));
+    };
+    camRecorder.start();
+    camRecording = true;
+    $('cam-record-btn').textContent = '■ Stop & send';
+    $('cam-status').innerHTML = '<span class="rec-dot"></span> Recording… tap Stop to finish.';
+  } else {
+    camRecorder.stop();
+    camRecording = false;
+  }
+}
+function closeCamera() {
+  $('camera-modal').classList.add('hidden');
+  if (camStream) { camStream.getTracks().forEach((t) => t.stop()); camStream = null; }
+  if (camRecorder && camRecorder.state !== 'inactive') { try { camRecorder.stop(); } catch (e) {} }
+  $('cam-preview').srcObject = null;
 }
 
 /* ================= emoji + gift pickers ================= */
@@ -826,64 +1030,125 @@ async function adminMessage(username) {
 }
 
 /* ================= calls (WebRTC, Socket.IO signalling) ================= */
+/* v2 fix — the v1 bug: the caller sent the SDP offer inside startCall, BEFORE
+   the callee had accepted and created a PeerConnection, so the offer was
+   dropped and no audio ever flowed. Now: invite -> ringing -> accept ->
+   caller creates the PeerConnection + offer. Audio constraints use echo
+   cancellation / noise suppression / auto gain, and voice calls use a
+   dedicated <audio> element (a display:none <video> can be muted by the
+   browser), with speaker/volume control. */
 let pc = null, localStream = null, callPeer = null, callKind = 'voice', incomingFrom = null, incomingKind = 'voice';
-const ICE = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+let callTimerInt = null, callStartAt = 0, ringInt = null, speakerOn = true;
+const ICE = { iceServers: [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+] };
+const CALL_MEDIA = { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false };
 function makePC() {
   const p = new RTCPeerConnection(ICE);
   p.onicecandidate = (e) => { if (e.candidate && callPeer) socket.emit('call:signal', { to: callPeer, data: { ice: e.candidate } }); };
-  p.ontrack = (e) => { $('remote-video').srcObject = e.streams[0]; };
+  p.ontrack = (e) => {
+    const stream = e.streams[0];
+    const audio = $('remote-audio');
+    audio.srcObject = stream; audio.volume = speakerOn ? 1 : 0; audio.muted = false;
+    audio.play().catch(() => {});
+    if (callKind === 'video') { $('remote-video').srcObject = stream; $('remote-video').play().catch(() => {}); }
+    $('call-status').textContent = '✅ Connected — ' + (callKind === 'video' ? 'video + audio live' : 'audio live');
+  };
+  p.onconnectionstatechange = () => {
+    if (p.connectionState === 'connected') { $('call-status').textContent = '✅ Connected'; startCallTimer(); }
+    if (p.connectionState === 'failed' || p.connectionState === 'disconnected') $('call-status').textContent = '⚠️ Connection weak — check network…';
+  };
   return p;
 }
+async function getCallMedia(kind) {
+  const c = { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: kind === 'video' ? { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' } : false };
+  return navigator.mediaDevices.getUserMedia(c);
+}
+function startRingTone() {
+  stopRingTone();
+  ringInt = setInterval(() => playSound('call'), 1200);
+  playSound('call');
+}
+function stopRingTone() { if (ringInt) { clearInterval(ringInt); ringInt = null; } }
+function startCallTimer() {
+  if (callTimerInt) return;
+  callStartAt = Date.now();
+  callTimerInt = setInterval(() => {
+    const sec = Math.floor((Date.now() - callStartAt) / 1000);
+    $('call-timer').textContent = Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+  }, 1000);
+}
+function stopCallTimer() { if (callTimerInt) { clearInterval(callTimerInt); callTimerInt = null; } $('call-timer').textContent = ''; }
 async function startCall(kind) {
   if (!activeChat || activeChat.kind !== 'dm') { toast('Voice/video calls are 1:1 — open a person\'s chat first.'); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast('❌ Calls need HTTPS + a browser with camera/mic support.'); return; }
   callPeer = activeChat.peer; callKind = kind;
-  try {
-    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: kind === 'video' });
-  } catch (e) { toast('❌ Cannot access microphone/camera: ' + e.message); return; }
-  $('local-video').srcObject = localStream;
-  $('local-video').style.display = kind === 'video' ? 'block' : 'none';
-  $('remote-video').style.display = kind === 'video' ? 'block' : 'none';
-  pc = makePC();
-  localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
-  const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
-  socket.emit('call:invite', { to: callPeer, kind });
-  socket.emit('call:signal', { to: callPeer, data: { offer } });
   $('call-overlay').classList.remove('hidden');
   $('call-peer').textContent = 'Calling ' + (activeChat.user ? activeChat.user.displayName : callPeer) + '… (' + kind + ')';
   $('call-status').textContent = '📞 Calling…';
-  playSound('call');
+  $('voice-note').classList.toggle('hidden', kind !== 'voice');
+  $('call-videos').style.display = kind === 'video' ? 'block' : 'none';
+  $('cam-btn').style.display = kind === 'video' ? '' : 'none';
+  startRingTone();
+  socket.emit('call:invite', { to: callPeer, kind });
+  // No offer yet — it is created in onCallAccepted, after the callee answers.
 }
 function onIncomingCall(from, kind) {
   incomingFrom = from; incomingKind = kind;
   $('incoming-text').textContent = '📞 Incoming ' + kind + ' call from ' + from;
   $('incoming-call').classList.remove('hidden');
-  playSound('call');
+  startRingTone();
+  if (socket) socket.emit('call:ringing', { to: from });
+  notify('📞 Incoming ' + kind + ' call', 'From ' + from + ' — tap to answer.', () => {});
 }
 async function acceptCall() {
   $('incoming-call').classList.add('hidden');
+  stopRingTone();
   callPeer = incomingFrom; callKind = incomingKind;
   try {
-    localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: callKind === 'video' });
-  } catch (e) { toast('❌ Cannot access microphone/camera: ' + e.message); return; }
-  $('local-video').srcObject = localStream;
-  $('local-video').style.display = callKind === 'video' ? 'block' : 'none';
-  $('remote-video').style.display = callKind === 'video' ? 'block' : 'none';
+    localStream = await getCallMedia(callKind);
+  } catch (e) { toast('❌ Cannot access microphone/camera: ' + e.message + ' — allow mic/camera permission and try again.'); return; }
+  setupLocalPreview();
   pc = makePC();
   localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
   socket.emit('call:accept', { to: callPeer });
   $('call-overlay').classList.remove('hidden');
   $('call-peer').textContent = 'In ' + callKind + ' call with ' + callPeer;
-  $('call-status').textContent = '✅ Connected';
+  $('call-status').textContent = '✅ Connected — waiting for audio…';
+  $('voice-note').classList.toggle('hidden', callKind !== 'voice');
+  $('call-videos').style.display = callKind === 'video' ? 'block' : 'none';
+  $('cam-btn').style.display = callKind === 'video' ? '' : 'none';
   playSound('success');
+}
+function setupLocalPreview() {
+  $('local-video').srcObject = localStream;
+  $('local-video').style.display = callKind === 'video' ? 'block' : 'none';
+  $('remote-video').style.display = callKind === 'video' ? 'block' : 'none';
 }
 function declineCall() {
   $('incoming-call').classList.add('hidden');
+  stopRingTone();
   if (incomingFrom) socket.emit('call:decline', { to: incomingFrom });
   incomingFrom = null;
 }
 async function onCallAccepted() {
-  $('call-status').textContent = '✅ Connected';
+  // Callee answered and has a PeerConnection ready — NOW create the offer.
+  stopRingTone();
+  $('call-status').textContent = '✅ Answered — connecting audio…';
+  try {
+    if (!localStream) localStream = await getCallMedia(callKind);
+    setupLocalPreview();
+    if (!pc) {
+      pc = makePC();
+      localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+    }
+    const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: callKind === 'video' });
+    await pc.setLocalDescription(offer);
+    socket.emit('call:signal', { to: callPeer, data: { offer } });
+  } catch (e) { toast('❌ Call failed: ' + e.message); endCallCleanup(); }
   playSound('success');
 }
 async function onCallSignal(from, data) {
@@ -917,15 +1182,24 @@ function toggleCamera() {
   $('cam-btn').textContent = track.enabled ? '🎥 Camera' : '📷 Camera off';
   playSound('tap');
 }
+function toggleSpeaker() {
+  speakerOn = !speakerOn;
+  const audio = $('remote-audio');
+  if (audio) { audio.volume = speakerOn ? 1 : 0; }
+  $('speaker-btn').textContent = speakerOn ? '🔊 Speaker' : '🔈 Speaker off';
+  playSound('tap');
+}
 function endCall() {
   if (callPeer) socket.emit('call:end', { to: callPeer });
   endCallCleanup();
 }
 function endCallCleanup() {
+  stopRingTone(); stopCallTimer();
   if (pc) { pc.close(); pc = null; }
   if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
   $('remote-video').srcObject = null;
   $('local-video').srcObject = null;
+  const audio = $('remote-audio'); if (audio) audio.srcObject = null;
   $('call-overlay').classList.add('hidden');
   callPeer = null;
 }

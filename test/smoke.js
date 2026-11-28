@@ -92,6 +92,19 @@ async function upload(token, filename) {
   r = await req('/api/contacts', { method: 'POST', body: JSON.stringify({ username: 'ahmed', displayName: 'Ahmed Bhai' }) }, aliTok);
   check('ali adds ahmed as contact (saved name)', r.status === 201 && r.data.contact.displayName === 'Ahmed Bhai', JSON.stringify(r.data));
 
+  // --- ticks v2: sent while recipient offline = single tick (not delivered) ---
+  r = await req('/api/messages', { method: 'POST', body: JSON.stringify({ to: 'ahmed', type: 'text', text: 'tick check' }) }, aliTok);
+  check('v2 tick: offline recipient -> deliveredTo empty (1 grey tick)', r.status === 201 && Array.isArray(r.data.message.deliveredTo) && r.data.message.deliveredTo.length === 0, JSON.stringify(r.data.message));
+  const tickMsgId = r.data.message.id;
+  r = await req('/api/messages/ahmed%7Cali', {}, ahmedTok);
+  check('v2 tick: recipient opens chat -> message marked read', r.ok && (r.data.messages.find((m) => m.id === tickMsgId) || {}).readBy && r.data.messages.find((m) => m.id === tickMsgId).readBy.includes('ahmed'));
+  r = await req('/api/messages/ahmed%7Cali', {}, aliTok);
+  check('v2 tick: sender sees delivered + read (2 blue ticks)', r.ok && ((r.data.messages.find((m) => m.id === tickMsgId) || {}).deliveredTo || []).includes('ahmed'));
+  r = await req('/api/notifications/unread', {}, aliTok);
+  check('v2 notifications unread endpoint responds', r.ok && typeof r.data.unread === 'number', JSON.stringify(r.data));
+  r = await req('/api/push/status', {}, aliTok);
+  check('v2 push status endpoint responds (honest: not configured)', r.ok && r.data.pushConfigured === false);
+
   // --- 1:1 text + emoji ---
   r = await req('/api/messages', { method: 'POST', body: JSON.stringify({ to: 'ahmed', type: 'text', text: 'Salam Ahmed! 😀🎉' }) }, aliTok);
   check('ali sends text+emoji to ahmed', r.status === 201 && r.data.message.text.includes('😀'), JSON.stringify(r.data));

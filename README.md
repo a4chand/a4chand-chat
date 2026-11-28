@@ -128,10 +128,23 @@ Same method as the A4CHAND SMM panel APK (`a4chand-jaanji-money.apk`):
 
 ## Known limits (honest notes)
 
-- **Push to a closed phone is not built.** Notifications work while the app
-  tab is open or in the background (Notification API + service worker).
-  Notifying a fully closed phone needs a push service (e.g. Firebase Cloud
-  Messaging + VAPID keys) — not included.
+- **Push to a FULLY CLOSED phone is not built.** v2 added: service-worker
+  notifications, a 20s background-polling fallback while the app is
+  backgrounded (not fully closed), Web Push subscription storage
+  (`POST /api/push/subscribe`, `GET /api/push/status` reports
+  `pushConfigured:false`), and a proper notification icon. Notifying a fully
+  closed phone needs a push service (Firebase Cloud Messaging + VAPID keys)
+  — not included, and no real phone can verify it until those keys exist.
+- **Calls (v2):** offer is now sent only after the callee accepts (v1 sent it
+  before a PeerConnection existed, so audio never flowed); mic uses echo
+  cancellation / noise suppression / auto gain; voice calls use a dedicated
+  `<audio>` element with speaker control. Still 1:1, both online, needs
+  mic/camera permission + HTTPS; strict networks may need a TURN server.
+- **Ticks (v2):** 1 grey = sent (recipient offline), 2 grey = delivered
+  (recipient online), 2 blue = seen — persisted in `delivered_to`/`read_by`.
+- **Video quality (v2):** Full HD sends the original file unchanged; there is
+  no server-side transcoding on this free host, so Standard/Data saver are
+  stored choices shown on the message, not re-encodes.
 - **Calls need both people online in the app** and a working camera/mic
   permission; they are 1:1 only (no group calls). WebRTC uses a free public
   STUN server; on very strict networks a TURN server would be needed.

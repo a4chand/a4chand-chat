@@ -45,7 +45,8 @@ const mapMsg = (r) => r ? {
   id: r.id, chatId: r.chat_id, from: r.sender, type: r.type, text: r.text || '',
   mediaUrl: r.media_url || '', gift: r.gift || '', viewOnce: !!r.view_once,
   autoReply: !!r.auto_reply, deletedForEveryone: !!r.deleted_for_everyone,
-  viewedBy: r.viewed_by || [], readBy: r.read_by || [], deletedFor: r.deleted_for || [],
+  viewedBy: r.viewed_by || [], readBy: r.read_by || [], deliveredTo: r.delivered_to || [],
+  deletedFor: r.deleted_for || [], quality: r.quality || '', muted: !!r.muted,
   createdAt: Number(r.created_at),
 } : null;
 const mapStatus = (r) => r ? {
@@ -127,6 +128,34 @@ async function issueToken(username) {
 app.get('/api/healthz', async (req, res) => {
   const { rows } = await pool.query('SELECT COUNT(*)::int AS n FROM users');
   res.json({ status: 'ok', app: 'A4CHAND', users: rows[0].n });
+});
+
+// ---------- push subscription scaffolding ----------
+// True push to a FULLY CLOSED phone needs FCM/VAPID keys, which are not
+// configured on this free deployment. We store Web Push subscriptions so a
+// push service can be wired later without a code change, and the client
+// meanwhile uses SW notifications + background polling (see README).
+app.post('/api/push/subscribe', auth, async (req, res, next) => {
+  try {
+    const sub = req.body && req.body.subscription;
+    if (!sub || !sub.endpoint) return res.status(400).json({ error: 'No subscription' });
+    await pool.query(
+      `INSERT INTO push_subscriptions (username, endpoint, subscription, created_at) VALUES ($1,$2,$3,$4)
+       ON CONFLICT (endpoint) DO UPDATE SET username=EXCLUDED.username, subscription=EXCLUDED.subscription`,
+      [req.user.username, String(sub.endpoint).slice(0, 1000), JSON.stringify(sub).slice(0, 4000), now()]);
+    res.json({ ok: true, pushConfigured: false, note: 'Subscription stored. Server-side push sender not configured (no VAPID/FCM keys); notifications use service-worker + polling while the app is installed/backgrounded.' });
+  } catch (e) { next(e); }
+});
+app.get('/api/push/status', auth, async (req, res) => {
+  res.json({ pushConfigured: false, mode: 'service-worker + background polling', note: 'Fully-closed-phone push needs FCM/VAPID keys.' });
+});
+// Unread count for background polling (lightweight)
+app.get('/api/notifications/unread', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT COUNT(*)::int AS n FROM messages WHERE sender <> $1 AND NOT ($1 = ANY(read_by)) AND NOT ($1 = ANY(deleted_for))`, [req.user.username]);
+    res.json({ unread: rows[0].n });
+  } catch (e) { next(e); }
 });
 
 // ---------- auth routes (signup is PENDING until admin approves) ----------
@@ -263,8 +292,8 @@ app.post('/api/admin/users/:username/approve', auth, adminOnly, async (req, res,
       const chatId = chatIdFor(ADMIN_USERNAME, u.username);
       const wid = uid();
       await pool.query(
-        `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, deleted_for, created_at)
-         VALUES ($1,$2,$3,'text',$4,'','',FALSE,TRUE,FALSE,'{}',$5,'{}',$6)`,
+        `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, delivered_to, deleted_for, quality, muted, created_at)
+         VALUES ($1,$2,$3,'text',$4,'','',FALSE,TRUE,FALSE,'{}',$5,'{}','{}','',FALSE,$6)`,
         [wid, chatId, ADMIN_USERNAME, String(s.welcomeMessage).slice(0, 1000), [ADMIN_USERNAME], now()]);
       io.to(u.username).emit('message:new', { message: {
         id: wid, chatId, from: ADMIN_USERNAME, type: 'text', text: String(s.welcomeMessage).slice(0, 1000),
@@ -389,13 +418,26 @@ app.get('/api/messages/:chatId', auth, async (req, res, next) => {
   try {
     const chatId = decodeURIComponent(req.params.chatId);
     if (!(await canAccessChat(chatId, req.user.username))) return res.status(403).json({ error: 'No access to this chat' });
-    const { rows } = await pool.query(
-      'SELECT * FROM messages WHERE chat_id=$1 AND NOT ($2 = ANY(deleted_for)) ORDER BY created_at ASC',
+    // mark as DELIVERED (I am online now) + READ, then tell senders live
+    const { rows: newly } = await pool.query(
+      `SELECT id, sender FROM messages WHERE chat_id=$1 AND sender <> $2
+       AND (NOT ($2 = ANY(delivered_to)) OR NOT ($2 = ANY(read_by)))`,
       [chatId, req.user.username]);
-    // mark as read by me
+    await pool.query(
+      `UPDATE messages SET delivered_to = array_append(delivered_to, $2)
+       WHERE chat_id=$1 AND sender <> $2 AND NOT ($2 = ANY(delivered_to))`,
+      [chatId, req.user.username]);
     await pool.query(
       `UPDATE messages SET read_by = array_append(read_by, $2)
        WHERE chat_id=$1 AND sender <> $2 AND NOT ($2 = ANY(read_by))`,
+      [chatId, req.user.username]);
+    const senders = [...new Set(newly.map((r) => r.sender).filter(Boolean))];
+    senders.forEach((snd) => {
+      io.to(snd).emit('message:delivered', { chatId, by: req.user.username });
+      io.to(snd).emit('message:read', { chatId, by: req.user.username });
+    });
+    const { rows } = await pool.query(
+      'SELECT * FROM messages WHERE chat_id=$1 AND NOT ($2 = ANY(deleted_for)) ORDER BY created_at ASC',
       [chatId, req.user.username]);
     res.json({ messages: rows.map(mapMsg) });
   } catch (e) { next(e); }
@@ -403,7 +445,7 @@ app.get('/api/messages/:chatId', auth, async (req, res, next) => {
 
 app.post('/api/messages', auth, async (req, res, next) => {
   try {
-    const { to, groupId, type, text, mediaUrl, gift, viewOnce } = req.body || {};
+    const { to, groupId, type, text, mediaUrl, gift, viewOnce, quality, muted } = req.body || {};
     const from = req.user.username;
     let chatId, recipients = [];
     if (groupId) {
@@ -423,19 +465,25 @@ app.post('/api/messages', auth, async (req, res, next) => {
     const mtype = ['text', 'image', 'video', 'gift'].includes(type) ? type : 'text';
     if (mtype === 'text' && !String(text || '').trim()) return res.status(400).json({ error: 'Message text is empty' });
     if ((mtype === 'image' || mtype === 'video') && !mediaUrl) return res.status(400).json({ error: 'No media attached' });
+    // Ticks: delivered at send-time ONLY if the recipient is online right now.
+    // Offline recipient => single grey tick until they come online / open the chat.
+    const deliveredTo = recipients.filter((r) => onlineUsers[r]);
     const m = {
       id: uid(), chatId, from, type: mtype,
       text: mtype === 'text' ? String(text).slice(0, 4000) : String(text || '').slice(0, 500),
       mediaUrl: mediaUrl || '', gift: gift || '',
       viewOnce: !!viewOnce && (mtype === 'image' || mtype === 'video'),
       autoReply: false, deletedForEveryone: false,
-      viewedBy: [], readBy: [from], deletedFor: [], createdAt: now(),
+      viewedBy: [], readBy: [from], deliveredTo, deletedFor: [],
+      quality: ['Full HD', 'Standard', 'Data saver'].includes(quality) ? quality : '',
+      muted: !!muted, createdAt: now(),
     };
     await pool.query(
-      `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, deleted_for, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-      [m.id, m.chatId, m.from, m.type, m.text, m.mediaUrl, m.gift, m.viewOnce, false, false, [], [from], [], m.createdAt]);
+      `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, delivered_to, deleted_for, quality, muted, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+      [m.id, m.chatId, m.from, m.type, m.text, m.mediaUrl, m.gift, m.viewOnce, false, false, [], [from], deliveredTo, [], m.quality, m.muted, m.createdAt]);
     recipients.forEach((r) => io.to(r).emit('message:new', { message: m }));
+    if (deliveredTo.length) io.to(from).emit('message:delivered', { chatId, by: deliveredTo[0], messageId: m.id });
     io.to(from).emit('message:sent', { message: m });
     // ---- admin auto-reply: anyone messaging A4CHAND gets an instant reply ----
     if (!groupId && recipients[0] === ADMIN_USERNAME && from !== ADMIN_USERNAME) {
@@ -448,8 +496,8 @@ app.post('/api/messages', auth, async (req, res, next) => {
           deletedForEveryone: false, viewedBy: [], readBy: [ADMIN_USERNAME], deletedFor: [], createdAt: now(),
         };
         await pool.query(
-          `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, deleted_for, created_at)
-           VALUES ($1,$2,$3,'text',$4,'','',FALSE,TRUE,FALSE,'{}',$5,'{}',$6)`,
+          `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, delivered_to, deleted_for, quality, muted, created_at)
+           VALUES ($1,$2,$3,'text',$4,'','',FALSE,TRUE,FALSE,'{}',$5,'{}','{}','',FALSE,$6)`,
           [auto.id, auto.chatId, ADMIN_USERNAME, auto.text, [ADMIN_USERNAME], auto.createdAt]);
         io.to(from).emit('message:new', { message: auto });
       }
@@ -760,16 +808,29 @@ io.on('connection', (socket) => {
     socket.join(me);
     onlineUsers[me] = socket.id;
     await pool.query('UPDATE users SET last_seen=$1 WHERE username=$2', [now(), me]).catch(() => {});
-    socket.broadcast.emit('presence', { username: me, online: true });
+    // I just came online: everything unread addressed to me is now DELIVERED.
+    try {
+      const { rows: und } = await pool.query(
+        `SELECT DISTINCT chat_id, sender FROM messages WHERE sender <> $1 AND NOT ($1 = ANY(delivered_to)) AND NOT ($1 = ANY(deleted_for))`, [me]);
+      await pool.query(
+        `UPDATE messages SET delivered_to = array_append(delivered_to, $1) WHERE sender <> $1 AND NOT ($1 = ANY(delivered_to))`, [me]);
+      [...new Set(und.map((r) => r.sender).filter(Boolean))].forEach((snd) =>
+        io.to(snd).emit('message:delivered', { chatId: und.find((r) => r.sender === snd).chat_id, by: me }));
+    } catch (e) {}
+    socket.broadcast.emit('presence', { username: me, online: true, lastSeen: now() });
   });
   socket.on('typing', ({ to, isTyping }) => {
     if (me && to) io.to(norm(to)).emit('typing', { from: me, isTyping: !!isTyping });
   });
   // ---- call signalling (WebRTC) ----
+  // Invite first, offer ONLY after accept (v1 sent the offer before the
+  // callee had a PeerConnection, so it was dropped and audio never flowed).
   socket.on('call:invite', ({ to, kind }) => {
     if (!me) return;
+    if (!onlineUsers[norm(to)]) { socket.emit('call:unavailable', { to: norm(to) }); return; }
     io.to(norm(to)).emit('call:incoming', { from: me, kind: kind === 'video' ? 'video' : 'voice' });
   });
+  socket.on('call:ringing', ({ to }) => { if (me) io.to(norm(to)).emit('call:ringing', { from: me }); });
   socket.on('call:accept', ({ to }) => { if (me) io.to(norm(to)).emit('call:accepted', { from: me }); });
   socket.on('call:decline', ({ to }) => { if (me) io.to(norm(to)).emit('call:declined', { from: me }); });
   socket.on('call:end', ({ to }) => { if (me) io.to(norm(to)).emit('call:ended', { from: me }); });
@@ -779,8 +840,9 @@ io.on('connection', (socket) => {
   socket.on('disconnect', async () => {
     if (me && onlineUsers[me] === socket.id) {
       delete onlineUsers[me];
-      await pool.query('UPDATE users SET last_seen=$1 WHERE username=$2', [now(), me]).catch(() => {});
-      socket.broadcast.emit('presence', { username: me, online: false });
+      const ts = now();
+      await pool.query('UPDATE users SET last_seen=$1 WHERE username=$2', [ts, me]).catch(() => {});
+      socket.broadcast.emit('presence', { username: me, online: false, lastSeen: ts });
     }
   });
 });
