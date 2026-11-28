@@ -39,6 +39,7 @@ const mapUser = (r) => r ? {
   username: r.username, displayName: r.display_name, bio: r.bio || '',
   avatarUrl: r.avatar_url || '', role: r.role, verified: !!r.verified,
   approved: !!r.approved, banned: !!r.banned,
+  themePref: r.theme_pref || 'system',
   createdAt: Number(r.created_at), lastSeen: Number(r.last_seen),
 } : null;
 const mapMsg = (r) => r ? {
@@ -250,13 +251,19 @@ app.patch('/api/users/:username', auth, async (req, res, next) => {
     if (req.user.username !== target && req.user.role !== 'admin') {
       return res.status(403).json({ error: 'You can only edit your own profile' });
     }
-    const { displayName, bio, avatarUrl } = req.body || {};
+    const { displayName, bio, avatarUrl, themePref, aiApiKey } = req.body || {};
+    const theme = ['light', 'dark', 'system'].includes(themePref) ? themePref : null;
     await pool.query(
       `UPDATE users SET display_name = COALESCE(NULLIF($1,''), display_name),
-        bio = COALESCE($2, bio), avatar_url = COALESCE($3, avatar_url) WHERE username=$4`,
+        bio = COALESCE($2, bio), avatar_url = COALESCE($3, avatar_url),
+        theme_pref = COALESCE($5, theme_pref),
+        ai_api_key = COALESCE($6, ai_api_key)
+        WHERE username=$4`,
       [displayName !== undefined ? String(displayName).trim().slice(0, 40) : null,
        bio !== undefined ? String(bio).slice(0, 200) : null,
-       avatarUrl !== undefined ? String(avatarUrl).slice(0, 500) : null, target]);
+       avatarUrl !== undefined ? String(avatarUrl).slice(0, 500) : null, target,
+       theme,
+       aiApiKey !== undefined ? String(aiApiKey).slice(0, 200) : null]);
     res.json({ user: await getUser(target) });
   } catch (e) { next(e); }
 });
@@ -408,6 +415,99 @@ app.delete('/api/contacts/:username', auth, async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// ---------- A4CHAND AI — built-in assistant (no external key needed) ----------
+const AI_USERNAME = 'a4chand-ai';
+function aiReplyFor(rawText, fromName) {
+  const text = String(rawText || '').trim();
+  const t = text.toLowerCase();
+  const urdu = /[\u0600-\u06FF]/.test(text) || /\b(kya|likho|batao|mujhe|meri|mera|kaise|karo|chahiye|shukriya|salam)\b/.test(t);
+  const name = fromName ? ' ' + fromName : '';
+  const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+  if (/(^|\b)(salam|aoa|assalam|hello|hi+|hey|good morning|good evening)\b/.test(t) || t.length < 6) {
+    return urdu
+      ? `Salam${name}! 👋 Main A4CHAND AI hoon — aapka built-in assistant.\n\nMain ye kar sakta hoon:\n✍️ Kisi message ka reply draft karna\n💬 Koi message likhna (birthday, sorry, thanks…)\n💡 Bio / status ke ideas\n😄 Joke sunana\n\nKoi message paste karo aur bolo “reply draft karo”, ya bas batao kya likhwana hai!`
+      : `Hi${name}! 👋 I'm A4CHAND AI — your built-in assistant.\n\nI can:\n✍️ Draft a reply to any message\n💬 Write a message (birthday, sorry, thanks…)\n💡 Suggest bio / status ideas\n😄 Tell a joke\n\nPaste a message and say “draft a reply”, or just tell me what to write!`;
+  }
+  if (/\b(help|madad|kya kar sakte|what can you do|capabilit)/.test(t)) {
+    return urdu
+      ? `Ye sab kar sakta hoon:\n• “reply draft karo: [message]” — 3 reply options dunga\n• “birthday wish likho” / “sorry likho” / “thanks likho”\n• “bio ideas” ya “status ideas”\n• “joke sunao”\n• “time batao”\n\nBas likh do kya chahiye! ✨`
+      : `Here's what I can do:\n• “draft a reply: [message]” — I'll give you 3 reply options\n• “write a birthday wish” / “write a sorry” / “write a thanks”\n• “bio ideas” or “status ideas”\n• “tell me a joke”\n• “what's the time?”\n\nJust tell me what you need! ✨`;
+  }
+  if (/\b(birthday|janam din|sal girah)\b/.test(t)) {
+    return urdu
+      ? `🎂 Birthday wishes — koi ek pick kar lo:\n\n1. “Happy Birthday! 🎉 Allah aapko lambi zindagi aur har khushi de. Have a great day!”\n2. “Janam din mubarak! 🎂 Aapka saal khushiyon se bhara ho!”\n3. “Happy Birthday! 🥳 Cake khao, enjoy karo — aaj aapka din hai!”`
+      : `🎂 Birthday wishes — pick one:\n\n1. “Happy Birthday! 🎉 Wishing you health, happiness and a year full of good moments!”\n2. “Happy Birthday! 🥳 Eat cake, enjoy your day — it's all yours!”\n3. “Happy Birthday! 🎂 May this year bring you everything you're hoping for!”`;
+  }
+  if (/\b(sorry|maafi|maaf|apolog)/.test(t)) {
+    return urdu
+      ? `🙏 Sorry messages:\n\n1. “Sorry yaar, meri ghalti thi. Aap naraaz na hon — main theek kar dunga.”\n2. “I’m really sorry. Mujhe aapki baat samajhni chahiye thi.”\n3. “Maaf kar do, dil se sorry. Agli dafa aisa nahi hoga.”`
+      : `🙏 Sorry messages:\n\n1. “I'm really sorry — that was my mistake, and I'll make it right.”\n2. “I owe you an apology. I should have listened better.”\n3. “Sorry about that. I value you, and it won't happen again.”`;
+  }
+  if (/\b(thanks|thank you|shukriya)\b/.test(t)) {
+    return urdu
+      ? `💛 Thanks messages:\n\n1. “Bohat shukriya! Aapki madad ka main hamesha shukr-guzar rahunga.”\n2. “Thank you so much! Aap ke baghair ye mumkin nahi tha.”\n3. “Shukriya! Aap hamesha mere liye hote ho. 🙏”`
+      : `💛 Thanks messages:\n\n1. “Thank you so much — I really appreciate your help!”\n2. “Thanks a lot! I couldn't have done it without you.”\n3. “Thank you! You always come through. 🙏”`;
+  }
+  if (/\b(congrat|mubarak|congratulations)\b/.test(t)) {
+    return `🎉 “Congratulations! So happy for you — you truly deserve this. Wishing you even more success ahead!”\n\nYa chhota sa: “Mubarak! 🎉 Bohat khushi hui — well done!”`;
+  }
+  if (/\bbio\b/.test(t)) {
+    return `💡 Bio ideas — pick one:\n\n• “Chasing dreams, one day at a time. ✨”\n• “Simple living, big thinking. 🌙”\n• “Here to create, connect and grow. 🚀”\n• “Less talk, more action. 💪”\n• “Smile more, worry less. 😊”`;
+  }
+  if (/\bstatus\b/.test(t)) {
+    return `💡 Status ideas:\n\n• “Good vibes only. ✨”\n• “Busy making memories. 📸”\n• “Today is a good day to have a good day. ☀️”\n• “Working on something big. Stay tuned. 🚀”\n• “Alhamdulillah for everything. 🤲”`;
+  }
+  if (/\bjoke\b/.test(t)) {
+    return pick([
+      `😄 Why did the phone go to school? Because it wanted to be smarter! 📱`,
+      `😄 I told my computer I needed a break… now it won't stop sending me KitKat ads! 💻`,
+      `😄 Why don't scientists trust atoms? Because they make up everything! ⚛️`,
+    ]);
+  }
+  if (/\btime\b/.test(t) || /time batao/.test(t)) {
+    const now = new Date();
+    const pkt = now.toLocaleTimeString('en-GB', { timeZone: 'Asia/Karachi', hour: '2-digit', minute: '2-digit' });
+    return `🕐 Abhi Pakistan time: ${pkt} (PKT).`;
+  }
+  if (/\b(who are you|tum kaun|tum kon|what are you)\b/.test(t)) {
+    return `Main A4CHAND AI hoon ✨ — A4CHAND app ka built-in assistant. Main replies draft karta hoon, messages likhta hoon, bio/status ideas deta hoon — aur sab kuch app ke andar hi, bina kisi key ke.`;
+  }
+  const draftMatch = text.match(/draft[^:]*:?\s*(.+)/i) || text.match(/reply[^:]*:?\s*(.+)/i);
+  if (/\b(draft|reply)\b/.test(t) && draftMatch && draftMatch[1].length > 2) {
+    const q = draftMatch[1].trim().slice(0, 200);
+    return urdu
+      ? `✍️ “${q}” ke liye reply drafts:\n\n1. Short: “Theek hai, samajh gaya. 👍”\n2. Friendly: “Haan bilkul! Aap sahi keh rahe ho. 😊”\n3. Polite: “Shukriya batane ke liye, main dekh leta hoon.”\n\nKoi aur style chahiye to bolo — funny, formal ya short?`
+      : `✍️ Reply drafts for “${q}”:\n\n1. Short: “Got it, thanks! 👍”\n2. Friendly: “Haha, totally agree! 😊”\n3. Polite: “Thanks for letting me know — I'll look into it.”\n\nWant another style? Say funny, formal or shorter.`;
+  }
+  const writeMatch = text.match(/(write|likho)\s+(a\s+)?(.+)/i);
+  if (writeMatch && writeMatch[3].length > 2) {
+    const topic = writeMatch[3].trim().slice(0, 120);
+    return urdu
+      ? `✍️ “${topic}” par message draft:\n\n“Salam! Main ${topic} ke baare mein baat karna chahta hoon. Aapka kya khayal hai? 😊”\n\nAur detail do (kis ko bhejna hai, kya kehna hai) to main behtar draft likh dunga!`
+      : `✍️ Draft about “${topic}”:\n\n“Hi! I wanted to talk about ${topic}. What do you think? 😊”\n\nGive me a bit more detail (who it's for, what you want to say) and I'll write a better one!`;
+  }
+  return urdu
+    ? `Samajh gaya! ✨ Main is mein madad kar sakta hoon:\n\n• Kisi message ka reply chahiye? Message paste karo + “reply draft karo” likho.\n• Koi message likhwana hai? “likho: [topic]” likho.\n• “bio ideas”, “status ideas” ya “joke sunao” bhi try karo!\n\nKya likhwana hai?`
+    : `Got it! ✨ Here's how I can help:\n\n• Need a reply? Paste the message + write “draft a reply”.\n• Want me to write something? Write “write: [topic]”.\n• Try “bio ideas”, “status ideas” or “tell me a joke”!\n\nWhat would you like me to write?`;
+}
+async function maybeAiReply(chatId, from, recipients, text) {
+  if (groupIdUnused(chatId) || !recipients.includes(AI_USERNAME) || from === AI_USERNAME) return;
+  const replyText = aiReplyFor(text, from);
+  const auto = {
+    id: uid(), chatId, from: AI_USERNAME, type: 'text', text: replyText,
+    mediaUrl: '', gift: '', viewOnce: false, autoReply: false,
+    deletedForEveryone: false, viewedBy: [], readBy: [AI_USERNAME], deletedFor: [],
+    quality: '', muted: false, createdAt: now(),
+    replyTo: '', replyFrom: '', replyText: '', reactions: {}, edited: false,
+  };
+  await pool.query(
+    `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, delivered_to, deleted_for, quality, muted, created_at, reply_to, reply_from, reply_text, reactions, edited)
+     VALUES ($1,$2,$3,'text',$4,'','',FALSE,FALSE,FALSE,'{}',$5,$6,'{}','',FALSE,$7,'','','','{}',FALSE)`,
+    [auto.id, auto.chatId, AI_USERNAME, auto.text, [AI_USERNAME], [from], auto.createdAt]);
+  io.to(from).emit('message:new', { message: auto });
+}
+function groupIdUnused(chatId) { return chatId.startsWith('group:'); }
+
 // ---------- messages ----------
 async function canAccessChat(chatId, me) {
   if (chatId.startsWith('group:')) {
@@ -507,6 +607,8 @@ app.post('/api/messages', auth, async (req, res, next) => {
         io.to(from).emit('message:new', { message: auto });
       }
     }
+    // ---- A4CHAND AI: anyone messaging the bot gets an instant built-in reply ----
+    if (!groupId) await maybeAiReply(chatId, from, recipients, m.text);
     res.status(201).json({ message: m });
   } catch (e) { next(e); }
 });

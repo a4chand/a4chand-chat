@@ -53,6 +53,8 @@
           <button onclick="menuGo('linked')">🔗 Linked devices</button>
           <button onclick="menuGo('starred')">⭐ Starred</button>
           <button onclick="menuGo('readall')">✅ Read all</button>
+          <button onclick="menuGo('archived')">📦 Archived chats</button>
+          <button onclick="menuGo('theme')">🌙 Dark / Light theme</button>
           <button onclick="menuGo('settings')">⚙️ Settings</button>
           <button onclick="menuGo('admin')" id="menu-admin" class="hidden">🛡 Admin panel</button>
           <hr>
@@ -65,7 +67,7 @@
   <div class="layout">
     <aside class="sidebar">
       <div class="search-row">
-        <input id="search-input" placeholder="Search username… (exact)" onkeydown="if(event.key==='Enter')searchUser()">
+        <input id="search-input" placeholder="Search chats or username… (exact)" oninput="onSearchInput()" onkeydown="if(event.key==='Enter')searchUser()">
         <button class="add-btn" title="Add person" onclick="searchUser()">＋</button>
       </div>
       <div id="search-result" class="search-result hidden"></div>
@@ -123,6 +125,15 @@
           <input id="pw-old" type="password" placeholder="Current password">
           <input id="pw-new" type="password" placeholder="New password (min 4 chars)">
           <button class="btn-primary small" onclick="changePassword()">Change password</button>
+          <h3>Appearance — theme</h3>
+          <label class="sound-row"><input type="radio" name="theme-pick" value="light" onchange="setTheme('light')"> ☀️ Light (white)</label>
+          <label class="sound-row"><input type="radio" name="theme-pick" value="dark" onchange="setTheme('dark')"> 🌙 Dark</label>
+          <label class="sound-row"><input type="radio" name="theme-pick" value="system" onchange="setTheme('system')"> 🌓 System default (follows your phone)</label>
+          <h3>✨ A4CHAND AI</h3>
+          <p class="hint">Built-in AI assistant — message <b>A4CHAND AI</b> from your chat list. It drafts replies, writes messages, and gives bio/status ideas. No key needed for the basic version.</p>
+          <label>AI API key (optional — for full AI later) <input id="ai-key" type="password" placeholder="Paste a key only if you have one — leave empty otherwise" autocomplete="off"></label>
+          <button class="btn-primary small" onclick="saveAiKey()">Save AI key</button>
+          <div id="ai-key-msg" class="ok hidden"></div>
           <h3>Notifications</h3>
           <label class="sound-row"><input type="checkbox" id="notif-toggle" checked onchange="setNotifPref(this.checked)"> 🔔 Message notifications (sound + banner)</label>
           <button class="btn-primary small" onclick="testNotification()">Test notification</button>
@@ -160,6 +171,8 @@
               <div id="chat-menu" class="dropdown hidden">
                 <button onclick="chatMenuGo('info')">👤 View contact / group info</button>
                 <button onclick="chatMenuGo('star')" id="chat-menu-star">⭐ Star this chat</button>
+                <button onclick="chatMenuGo('pin')" id="chat-menu-pin">📌 Pin chat</button>
+                <button onclick="chatMenuGo('archive')">📦 Archive chat</button>
                 <button onclick="chatMenuGo('mute')" id="chat-menu-mute">🔕 Mute notifications</button>
                 <button onclick="chatMenuGo('search')">🔍 Search in chat</button>
               </div>
@@ -182,6 +195,7 @@
         <div id="messages" class="messages"></div>
         <div id="typing-ind" class="typing-ind hidden"></div>
         <div id="reply-preview" class="reply-preview hidden"></div>
+        <div id="ai-chips" class="ai-chips hidden"></div>
         <div id="react-bar" class="react-bar hidden"></div>
         <div id="voice-rec" class="voice-rec hidden">
           <span class="rec-dot"></span><span id="voice-rec-time">0:00</span>

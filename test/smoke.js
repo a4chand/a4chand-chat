@@ -260,6 +260,38 @@ async function upload(token, filename) {
   r = await req('/api/messages', { method: 'POST', body: JSON.stringify({ to: 'ahmed', type: 'audio', mediaUrl: adata.url }) }, aliTok);
   check('v3 voice-note audio message sends', r.status === 201 && r.data.message.type === 'audio', JSON.stringify(r.data));
 
+  // --- v3.1: A4CHAND AI bot ---
+  r = await req('/api/users/search?username=a4chand-ai', {}, aliTok);
+  check('v3.1 A4CHAND AI bot is searchable (verified)', r.ok && r.data.user.username === 'a4chand-ai' && r.data.user.verified === true, JSON.stringify(r.data));
+  r = await req('/api/messages', { method: 'POST', body: JSON.stringify({ to: 'a4chand-ai', type: 'text', text: 'Salam AI' }) }, aliTok);
+  check('v3.1 message to A4CHAND AI sends', r.status === 201, JSON.stringify(r.data));
+  await new Promise((res) => setTimeout(res, 200));
+  r = await req('/api/messages/a4chand-ai%7Cali', {}, aliTok);
+  const aiReply = (r.data.messages || []).find((m) => m.from === 'a4chand-ai');
+  check('v3.1 A4CHAND AI replies instantly (no key needed)', !!aiReply && /A4CHAND AI/.test(aiReply.text), JSON.stringify((r.data.messages || []).map((m) => m.from + ': ' + m.text.slice(0, 60))));
+  r = await req('/api/messages', { method: 'POST', body: JSON.stringify({ to: 'a4chand-ai', type: 'text', text: 'write a birthday wish' }) }, aliTok);
+  await new Promise((res) => setTimeout(res, 200));
+  r = await req('/api/messages/a4chand-ai%7Cali', {}, aliTok);
+  const aiBday = (r.data.messages || []).find((m) => m.from === 'a4chand-ai' && /Birthday/.test(m.text));
+  check('v3.1 AI writes a birthday wish on request', !!aiBday, JSON.stringify((r.data.messages || []).map((m) => m.text.slice(0, 50))));
+  r = await req('/api/messages', { method: 'POST', body: JSON.stringify({ to: 'a4chand-ai', type: 'text', text: 'draft a reply: see you tomorrow' }) }, aliTok);
+  await new Promise((res) => setTimeout(res, 200));
+  r = await req('/api/messages/a4chand-ai%7Cali', {}, aliTok);
+  const aiDraft = (r.data.messages || []).find((m) => m.from === 'a4chand-ai' && /draft/i.test(m.text));
+  check('v3.1 AI drafts reply options', !!aiDraft);
+
+  // --- v3.1: theme preference persists per account ---
+  r = await req('/api/users/ali', { method: 'PATCH', body: JSON.stringify({ themePref: 'dark' }) }, aliTok);
+  check('v3.1 set theme dark', r.ok && r.data.user.themePref === 'dark', JSON.stringify(r.data));
+  r = await req('/api/auth/me', {}, aliTok);
+  check('v3.1 theme survives fresh /me read (per-account)', r.ok && r.data.user.themePref === 'dark', JSON.stringify(r.data));
+  r = await req('/api/users/ali', { method: 'PATCH', body: JSON.stringify({ themePref: 'bogus' }) }, aliTok);
+  check('v3.1 invalid theme ignored (stays dark)', r.ok && r.data.user.themePref === 'dark', JSON.stringify(r.data));
+  r = await req('/api/users/ali', { method: 'PATCH', body: JSON.stringify({ themePref: 'system' }) }, aliTok);
+  check('v3.1 theme back to system', r.ok && r.data.user.themePref === 'system');
+  r = await req('/api/users/ali', { method: 'PATCH', body: JSON.stringify({ aiApiKey: 'sk-test-123' }) }, aliTok);
+  check('v3.1 AI key accepted but never returned by API', r.ok && !JSON.stringify(r.data).includes('sk-test-123'), JSON.stringify(r.data));
+
   console.log(`\n== ${pass} passed, ${fail} failed ==`);
   process.exit(fail ? 1 : 0);
 })().catch((e) => { console.error('SMOKE CRASH:', e); process.exit(2); });

@@ -100,6 +100,9 @@ CREATE TABLE IF NOT EXISTS app_settings (
   value TEXT NOT NULL
 );
 
+-- v3.1: per-user theme preference + optional AI key (never returned by the API)
+ALTER TABLE users ADD COLUMN IF NOT EXISTS theme_pref TEXT NOT NULL DEFAULT 'system';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ai_api_key TEXT NOT NULL DEFAULT '';
 -- v3: message replies / reactions / edit + call history (safe re-run)
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to TEXT NOT NULL DEFAULT '';
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_from TEXT NOT NULL DEFAULT '';

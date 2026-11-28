@@ -70,6 +70,30 @@ name/logo/icon):
   `POST /api/messages/:id/edit` (sender only), reply fields
   (`replyTo`/`replyFrom`/`replyText`) on send.
 
+## V3.1 (2026-11-28) — theme, A4CHAND AI, notification actions, sigma logo
+- **Theme** — proper Light (white, as in the screenshots) and Dark modes, plus
+  System default. Pick in Settings or the 3-dot menu; the choice is stored
+  per account on the server (`users.theme_pref`) and follows the user across
+  devices. No dark-blue-everything palette.
+- **A4CHAND AI** — built-in assistant contact (verified ✔, sigma logo DP).
+  Message it like any contact; the server answers instantly with a built-in
+  assistant (draft replies, write birthday/sorry/thanks messages, bio/status
+  ideas, jokes, time). No external API key needed; an optional key field in
+  Settings is stored server-side and never returned by the API.
+- **Notifications** — service-worker notifications carry **Reply** (inline
+  text) and **Mark as read** actions; marking read marks the sender's ticks
+  blue, exactly like opening the chat. (A fully-closed phone still needs
+  FCM/VAPID keys — see Known limits.)
+- **Logo** — new clean minimal sigma (Σ) mark, teal→navy tile with a small
+  gold crescent; used as app icon, header logo, admin DP and A4CHAND AI DP.
+  Android launcher icons regenerated from it.
+- **Edit** — pencil ✏️ on your own sent text messages (tap to edit, shows
+  “(edited)”), plus long-press → Delete for me / Delete for everyone.
+- **Pin / archive** — pin chats to the top, archive chats (3-dot menu →
+  Archived chats), live chat-list search filter, favourites/star, mute.
+- **Sounds + animations** — softer WebAudio tones with glide envelopes,
+  message pop animation, smooth tap transitions everywhere, mute toggle.
+
 ## Run locally
 
 ```bash

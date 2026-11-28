@@ -19,6 +19,11 @@ let replyToMsg = null;       // message being replied to
 let callHistory = [];
 let callLog = null;          // {peer, kind, direction, startedAt, logged}
 let mutedChats = new Set(JSON.parse(localStorage.getItem('a4chand_muted') || '[]'));
+let pinnedChats = new Set(JSON.parse(localStorage.getItem('a4chand_pinned') || '[]'));
+let archivedChats = new Set(JSON.parse(localStorage.getItem('a4chand_archived') || '[]'));
+let chatSearchQuery = '';
+function isPinned(chatId) { return pinnedChats.has(chatId); }
+function isArchived(chatId) { return archivedChats.has(chatId); }
 let favChats = new Set(JSON.parse(localStorage.getItem('a4chand_favs') || '[]'));
 let starredMsgs = JSON.parse(localStorage.getItem('a4chand_starred') || '[]');
 let vnStream = null, vnRecorder = null, vnChunks = [], vnStart = 0, vnTimer = null;
@@ -36,29 +41,32 @@ function ac() {
   if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
   return audioCtx;
 }
-function tone(freq, dur, type, vol, when) {
+function tone(freq, dur, type, vol, when, glideTo) {
   if (!soundEnabled) return;
   const ctx = ac(); if (!ctx) return;
   const t = ctx.currentTime + (when || 0);
   const o = ctx.createOscillator(), g = ctx.createGain();
   o.type = type || 'sine'; o.frequency.setValueAtTime(freq, t);
+  if (glideTo) o.frequency.exponentialRampToValueAtTime(glideTo, t + dur);
+  // soft attack + gentle decay so nothing is loud or harsh
   g.gain.setValueAtTime(0.0001, t);
-  g.gain.exponentialRampToValueAtTime(vol || 0.12, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(vol || 0.07, t + 0.015);
   g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
   o.connect(g); g.connect(ctx.destination);
-  o.start(t); o.stop(t + dur + 0.02);
+  o.start(t); o.stop(t + dur + 0.03);
 }
 function playSound(name) {
   if (!soundEnabled) return;
   try {
-    if (name === 'tap') tone(620, 0.06, 'sine', 0.08);
-    else if (name === 'open') { tone(520, 0.07, 'sine', 0.09); tone(760, 0.08, 'sine', 0.08, 0.06); }
-    else if (name === 'send') { tone(880, 0.07, 'sine', 0.1); tone(1170, 0.09, 'sine', 0.1, 0.07); }
-    else if (name === 'receive') { tone(700, 0.09, 'sine', 0.1); tone(940, 0.11, 'sine', 0.1, 0.09); }
-    else if (name === 'gift') { tone(660, 0.08, 'triangle', 0.12); tone(880, 0.08, 'triangle', 0.12, 0.08); tone(1320, 0.12, 'triangle', 0.12, 0.16); }
-    else if (name === 'call') { tone(950, 0.12, 'sine', 0.12); tone(950, 0.12, 'sine', 0.12, 0.2); tone(950, 0.12, 'sine', 0.12, 0.4); }
-    else if (name === 'success') { tone(523, 0.09, 'sine', 0.1); tone(659, 0.09, 'sine', 0.1, 0.08); tone(784, 0.14, 'sine', 0.1, 0.16); }
-    else if (name === 'error') tone(220, 0.15, 'sawtooth', 0.06);
+    if (name === 'tap') tone(660, 0.05, 'sine', 0.045);
+    else if (name === 'open') { tone(520, 0.07, 'sine', 0.05); tone(780, 0.08, 'sine', 0.05, 0.06); }
+    else if (name === 'send') { tone(740, 0.09, 'sine', 0.06, 0, 1180); tone(1180, 0.07, 'sine', 0.04, 0.08); }
+    else if (name === 'receive') { tone(880, 0.1, 'sine', 0.055); tone(1318, 0.13, 'sine', 0.045, 0.1); }
+    else if (name === 'pop') tone(980, 0.06, 'sine', 0.05, 0, 1240);
+    else if (name === 'gift') { tone(660, 0.08, 'triangle', 0.07); tone(880, 0.08, 'triangle', 0.07, 0.08); tone(1320, 0.12, 'triangle', 0.07, 0.16); }
+    else if (name === 'call') { tone(950, 0.12, 'sine', 0.07); tone(950, 0.12, 'sine', 0.07, 0.2); tone(950, 0.12, 'sine', 0.07, 0.4); }
+    else if (name === 'success') { tone(523, 0.09, 'sine', 0.06); tone(659, 0.09, 'sine', 0.06, 0.08); tone(784, 0.15, 'sine', 0.06, 0.16); }
+    else if (name === 'error') tone(220, 0.15, 'sine', 0.05);
   } catch (e) { /* audio not available */ }
 }
 // every tap/click plays a sound + CSS handles the animation
@@ -108,16 +116,29 @@ function showError(msg) {
   el.textContent = msg; el.classList.remove('hidden');
   playSound('error');
 }
-function notify(title, body, onclick) {
+async function notify(title, body, onclick, test) {
   toast(title + ': ' + body, onclick);
-  if (!notifOn) return;
+  if (!notifOn && !test) return;
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
-  // Service-worker notification survives backgrounding; plain Notification does not.
-  const payload = { type: 'notify', title, body, tag: 'a4chand-' + Date.now(), url: '/' };
+  const chatId = onclick && onclick.chatId ? onclick.chatId : null;
+  const opts = {
+    body, icon: '/logo.svg', badge: '/logo.svg', tag: chatId || ('a4chand-' + Date.now()),
+    renotify: true, vibrate: [200, 100, 200], data: { chatId, url: '/' },
+    // Inline reply + mark-as-read, right from the notification (WhatsApp-style).
+    actions: chatId
+      ? [{ action: 'reply', title: '↩️ Reply', type: 'text', placeholder: 'Type a reply…' },
+         { action: 'mark-read', title: '✅ Mark as read' }]
+      : [],
+  };
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.ready;
+      await reg.showNotification(title, opts);
+      return;
+    }
+  } catch (e) { /* fall through */ }
   if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-    navigator.serviceWorker.controller.postMessage(payload);
-  } else if (navigator.serviceWorker) {
-    navigator.serviceWorker.ready.then((reg) => reg.showNotification(title, { body, icon: '/logo.svg', badge: '/logo.svg', tag: payload.tag, vibrate: [200, 100, 200] })).catch(() => {});
+    navigator.serviceWorker.controller.postMessage({ type: 'notify', title, body, chatId, tag: opts.tag, url: '/' });
   } else if (document.hidden) {
     try { const n = new Notification(title, { body, icon: '/logo.svg' }); if (onclick) n.onclick = () => { window.focus(); onclick(); n.close(); }; } catch (e) {}
   }
@@ -125,13 +146,29 @@ function notify(title, body, onclick) {
 async function testNotification() {
   if (!('Notification' in window)) { toast('Browser notifications are not supported here.'); return; }
   if (Notification.permission !== 'granted') await Notification.requestPermission();
-  notify('A4CHAND', 'Test notification — if you saw this banner, notifications work on this device.');
+  await notify('🔔 A4CHAND — test', 'Notifications are working! Reply or mark as read right from here.', null, true);
+  toast('🔔 Test notification sent — check your notification bar');
+}
+// Service-worker replies / mark-as-read come back here (the SW cannot call the API itself).
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', async (e) => {
+    const d = e.data || {};
+    if (d.type === 'a4chand-mark-read' && d.chatId) {
+      try { await api('/api/messages/' + encodeURIComponent(d.chatId)); await loadChats(); toast('✅ Marked as read'); }
+      catch (err) { toast('❌ ' + err.message); }
+    } else if (d.type === 'a4chand-reply' && d.chatId && d.text) {
+      try {
+        const peer = d.chatId.split('|').find((x) => x !== (me && me.username));
+        if (peer) await api('/api/messages', { method: 'POST', body: JSON.stringify({ to: peer, type: 'text', text: d.text }) });
+        toast('✅ Reply sent');
+      } catch (err) { toast('❌ ' + err.message); }
+    } else if (d.type === 'a4chand-open-chat' && d.chatId) {
+      openChatById(d.chatId);
+    }
+  });
 }
 function setNotifPref(on) { notifOn = !!on; localStorage.setItem('a4chand_notif', notifOn ? 'on' : 'off'); toast(notifOn ? 'Notifications ON' : 'Notifications OFF'); }
-function setDarkMode(on) {
-  document.body.classList.toggle('dark', !!on);
-  localStorage.setItem('a4chand_dark', on ? 'on' : 'off');
-}
+
 async function registerPush() {
   // Store a Web Push subscription if the browser offers one; server returns
   // pushConfigured:false until VAPID/FCM keys exist (see README).
@@ -223,7 +260,7 @@ async function enterApp(user) {
   const st = $('sound-toggle'); if (st) st.checked = soundEnabled;
   if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
-  if (localStorage.getItem('a4chand_dark') === 'on') { document.body.classList.add('dark'); const dt = $('dark-toggle'); if (dt) dt.checked = true; }
+  applyTheme(me.themePref || localStorage.getItem('a4chand_theme') || 'system');
   const nt = $('notif-toggle'); if (nt) nt.checked = notifOn;
   if (me.role === 'admin') { const ma = $('menu-admin'); if (ma) ma.classList.remove('hidden'); }
   registerPush();
@@ -237,6 +274,37 @@ async function loadAll() {
   await Promise.all([loadChats(), loadContacts(), loadGroups(), loadCommunities(), loadStatusFeed(), loadCalls()]);
   if (me.role === 'admin') loadAdmin();
 }
+
+/* ================= theme (Light / Dark / System — per account) ================= */
+let themeMedia = null;
+function applyTheme(pref) {
+  const p = pref || 'system';
+  let dark;
+  if (p === 'dark') dark = true;
+  else if (p === 'light') dark = false;
+  else dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  document.body.classList.toggle('dark', dark);
+  try { localStorage.setItem('a4chand_theme', p); } catch (e) {}
+  if (themeMedia) themeMedia.onchange = null;
+  if (p === 'system' && window.matchMedia) {
+    themeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+    themeMedia.onchange = () => applyTheme('system');
+  }
+  document.querySelectorAll('input[name="theme-pick"]').forEach((r) => { r.checked = r.value === p; });
+  const dt = $('dark-toggle'); if (dt) dt.checked = dark;
+}
+async function setTheme(pref) {
+  applyTheme(pref);
+  playSound('tap');
+  if (me) {
+    try {
+      const d = await api('/api/users/' + me.username, { method: 'PATCH', body: JSON.stringify({ themePref: pref }) });
+      if (d.user) me = d.user;
+    } catch (e) { /* saved locally; server sync retries next login */ }
+  }
+  toast(pref === 'dark' ? '🌙 Dark theme on' : pref === 'light' ? '☀️ Light theme on' : '🌓 System theme — follows your phone');
+}
+function setDarkMode(on) { setTheme(on ? 'dark' : 'light'); }
 
 /* ================= socket ================= */
 function connectSocket() {
@@ -330,7 +398,9 @@ function onIncomingMessage(m) {
     if (isMuted(m.chatId)) { loadChats(); return; }
     const senderName = m.from === 'a4chand' ? 'A4CHAND ✔' : m.from;
     const preview = m.type === 'text' ? m.text : (m.type === 'gift' ? '🎁 sent a gift' : (m.viewOnce ? '👁️ view-once ' + m.type : '📎 ' + m.type));
-    notify('💬 ' + senderName, preview.slice(0, 80), () => openChatById(m.chatId));
+    const openFn = () => openChatById(m.chatId);
+    openFn.chatId = m.chatId;
+    notify('💬 ' + senderName, preview.slice(0, 80), openFn);
   }
   loadChats();
 }
@@ -355,6 +425,12 @@ function menuGo(what) {
   if (what === 'linked') { showLinkedDevices(); return; }
   if (what === 'starred') { showStarred(); return; }
   if (what === 'readall') { readAllChats(); return; }
+  if (what === 'theme') {
+    const cur = document.body.classList.contains('dark') ? 'dark' : 'light';
+    setTheme(cur === 'dark' ? 'light' : 'dark');
+    return;
+  }
+  if (what === 'archived') { showArchived(); return; }
   if (what === 'admin') { switchTab('admin'); return; }
   switchTab('settings');
 }
@@ -374,6 +450,7 @@ function setChatFilter(f) {
 function closeChat() {
   exitSelection();
   activeChat = null;
+  renderAiChips();
   document.body.classList.remove('chat-open');
   $('chat-view').classList.add('hidden');
   $('empty-state').classList.remove('hidden');
@@ -397,6 +474,10 @@ function switchTab(name) {
 }
 
 /* ================= search + add person ================= */
+async function onSearchInput() {
+  chatSearchQuery = $('search-input').value.trim();
+  loadChats();
+}
 async function searchUser() {
   const q = $('search-input').value.trim().toLowerCase();
   const box = $('search-result');
@@ -463,12 +544,26 @@ async function loadChats() {
   badge.classList.toggle('hidden', !totalUnread);
   const mb = $('badge-chats-mobile');
   if (mb) { mb.textContent = totalUnread; mb.classList.toggle('hidden', !totalUnread); }
-  let list = chats;
+  let list = chats.filter((c) => !isArchived(c.chatId));
+  if (chatSearchQuery) {
+    const q = chatSearchQuery.toLowerCase();
+    list = list.filter((c) => {
+      const name = c.kind === 'group' ? c.group.name : displayNameOf(c.user, savedNameFor(c.peer));
+      return (name || '').toLowerCase().includes(q) || (c.peer || '').toLowerCase().includes(q);
+    });
+  }
   if (chatFilter === 'unread') list = list.filter((c) => (c.unread || 0) > 0);
   else if (chatFilter === 'favorites') list = list.filter((c) => isFav(c.chatId));
   else if (chatFilter === 'groups') list = list.filter((c) => c.kind === 'group');
+  list = [...list].sort((a, b) => (isPinned(b.chatId) ? 1 : 0) - (isPinned(a.chatId) ? 1 : 0));
   const emptyFor = { unread: 'No unread chats.', favorites: 'No favourite chats yet — long-press a chat header ★ to star it.', groups: 'No groups yet. Create one from the 3-dot menu → New group.' };
-  $('chat-list').innerHTML = list.length ? list.map((c) => {
+  const aiRow = `<div class="list-item ai-row" onclick="openAiChat()">
+      <img src="/logo.svg" class="avatar">
+      <div class="li-body"><div class="li-name">✨ A4CHAND AI <span class="verified-tick" title="Built-in AI assistant">✔</span></div>
+      <div class="li-sub">Ask me anything — I draft replies &amp; write messages</div></div>
+      <div class="li-time">AI</div>
+    </div>`;
+  $('chat-list').innerHTML = (aiRow + (list.length ? list.map((c) => {
     const isGroup = c.kind === 'group';
     const name = isGroup ? c.group.name : displayNameOf(c.user, savedNameFor(c.peer));
     const sub = lastPreview(c.lastMessage);
@@ -479,9 +574,9 @@ async function loadChats() {
       <div class="li-body"><div class="li-name">${isFav(c.chatId) ? '📌 ' : ''}${isGroup ? '👥 ' + esc(name) : esc(name) + tick(c.user) + adminTag(c.user)}</div>
       <div class="li-sub">${esc(subText)}</div></div>
       <div style="text-align:right">${c.lastMessage ? `<div class="li-time">${timeStr(c.lastMessage.createdAt)}</div>` : ''}
-      ${c.unread ? `<span class="unread-dot">${c.unread}</span>` : ''}${isMuted(c.chatId) ? '<div class="li-time">🔕</div>' : ''}</div>
+      ${c.unread ? `<span class="unread-dot">${c.unread}</span>` : ''}${isMuted(c.chatId) ? '<div class="li-time">🔕</div>' : ''}${isPinned(c.chatId) ? '<div class="li-time">📌</div>' : ''}</div>
     </div>`;
-  }).join('') : '<p class="hint" style="padding:10px">' + (chats.length ? emptyFor[chatFilter] : 'No chats yet. Search a username above (＋) to add a person and start chatting.') + '</p>';
+  }).join('') : '<p class="hint" style="padding:10px">' + (chats.length ? emptyFor[chatFilter] : 'No chats yet. Search a username above (＋) to add a person and start chatting.') + '</p>'));
 }
 function savedNameFor(username) {
   const c = contacts.find((x) => x.username === username);
@@ -517,6 +612,7 @@ function openChat(chat) {
   $('empty-state').classList.add('hidden');
   $('chat-view').classList.remove('hidden');
   renderChatHeader();
+  renderAiChips();
   loadMessages();
   loadChats();
   playSound('open');
@@ -568,6 +664,7 @@ function renderMessages() {
   box.innerHTML = activeMessages.map((m) => {
     const mine = m.from === me.username;
     const senderName = activeChat.kind === 'group' && !mine ? esc(m.from) : '';
+    const aiLabel = m.from === 'a4chand-ai' ? '<span class="ai-tag">✨ A4CHAND AI</span>' : '';
     const day = dayLabel(m.createdAt);
     const sep = day !== lastDay ? `<div class="date-pill">${day}</div>` : '';
     lastDay = day;
@@ -588,7 +685,9 @@ function renderMessages() {
     } else body = mediaHtml(m) + (m.text ? '<div>' + esc(m.text) + '</div>' : '');
     return sep + `<div class="msg ${mine ? 'me' : 'them'}${sel}" data-msg="${m.id}">
       ${senderName ? `<div class="sender">${senderName}</div>` : ''}
+      ${aiLabel}
       ${quote}${body}
+      ${mine && m.type === 'text' && !m.deletedForEveryone ? `<button class="edit-btn" title="Edit message" onclick="event.stopPropagation();editMessage('${m.id}')">✏️</button>` : ''}
       <div class="meta">${timeStr(m.createdAt)}${mine ? tickHtml(m) : ''}${m.autoReply ? ' • auto-reply' : ''}${m.quality ? ' • ' + esc(m.quality) : ''}${m.muted ? ' • 🔇 muted' : ''}</div>
       ${reactionsHtml(m)}
     </div>`;
@@ -650,16 +749,23 @@ async function reactTo(id, emoji) {
     playSound('tap'); renderMessages();
   } catch (err) { toast('❌ ' + err.message); }
 }
-async function selEdit() {
-  const m = selMsg(); if (!m) return;
+async function editMessage(id) {
+  const m = activeMessages.find((x) => x.id === id);
+  if (!m || m.from !== me.username || m.type !== 'text') return;
   const text = prompt('Edit message:', m.text);
-  if (text === null || !text.trim() || text === m.text) { exitSelection(); return; }
+  if (text === null || !text.trim() || text === m.text) return;
   try {
     await api('/api/messages/' + m.id + '/edit', { method: 'POST', body: JSON.stringify({ text: text.trim() }) });
     m.text = text.trim(); m.edited = true;
     playSound('success'); toast('✅ Message edited');
   } catch (err) { toast('❌ ' + err.message); }
-  exitSelection(); renderMessages();
+  renderMessages(); loadChats();
+}
+async function selEdit() {
+  const m = selMsg(); if (!m) return;
+  const wasSelected = selectedMsg;
+  exitSelection();
+  await editMessage(m.id);
 }
 function selInfo() {
   const m = selMsg(); if (!m) return;
@@ -948,6 +1054,21 @@ function chatMenuGo(what) {
     renderChatHeader(); loadChats();
     return;
   }
+  if (what === 'pin') {
+    if (isPinned(activeChat.chatId)) pinnedChats.delete(activeChat.chatId);
+    else pinnedChats.add(activeChat.chatId);
+    persistSet('a4chand_pinned', pinnedChats);
+    toast(isPinned(activeChat.chatId) ? '📌 Chat pinned to the top' : 'Chat unpinned');
+    loadChats();
+    return;
+  }
+  if (what === 'archive') {
+    archivedChats.add(activeChat.chatId);
+    persistSet('a4chand_archived', archivedChats);
+    toast('📦 Chat archived — find it in the 3-dot menu → Archived chats');
+    closeChat(); loadChats();
+    return;
+  }
   if (what === 'search') {
     const q = prompt('Search this chat for:');
     if (!q) return;
@@ -1085,6 +1206,26 @@ function sendGift(emoji) {
   sendMessage({ type: 'gift', gift: emoji });
 }
 
+function showArchived() {
+  const card = $('modal-card');
+  const items = [...archivedChats].map((chatId) => {
+    const c = chats.find((x) => x.chatId === chatId);
+    const name = c ? (c.kind === 'group' ? c.group.name : displayNameOf(c.user, savedNameFor(c.peer))) : chatId;
+    return `<div class="admin-user"><div class="grow"><b>${esc(name)}</b><br><span class="hint">${esc(chatId)}</span></div>
+      <button class="btn-ghost" onclick="unarchiveChat('${esc(chatId)}')">↩️ Unarchive</button></div>`;
+  }).join('');
+  card.innerHTML = `<h3>📦 Archived chats</h3>
+    ${items || '<p class="hint">No archived chats. Long-press a chat header → ⋮ → Archive to hide a chat here.</p>'}
+    <div class="row"><button class="btn-ghost" onclick="closeModal()">Close</button></div>`;
+  $('modal').classList.remove('hidden');
+  playSound('open');
+}
+function unarchiveChat(chatId) {
+  archivedChats.delete(chatId);
+  persistSet('a4chand_archived', archivedChats);
+  closeModal(); loadChats(); toast('↩️ Chat unarchived');
+}
+
 /* ================= 3-dot menu extras ================= */
 function openBroadcastComposer() {
   if (!contacts.length) { toast('Add a person first (search a username above), then broadcast.'); return; }
@@ -1137,6 +1278,35 @@ async function readAllChats() {
   }
   await loadChats();
   toast('✅ All chats marked as read');
+}
+
+/* ================= A4CHAND AI ================= */
+async function openAiChat() {
+  try {
+    const { user } = await api('/api/users/a4chand-ai');
+    openChat({ kind: 'dm', chatId: chatIdFor(me.username, 'a4chand-ai'), peer: 'a4chand-ai', user });
+  } catch (err) { toast('❌ ' + err.message); }
+}
+const AI_CHIPS = [
+  ['✍️ Draft a reply', 'draft a reply: '],
+  ['🎂 Birthday wish', 'write a birthday wish'],
+  ['🙏 Sorry message', 'write a sorry message'],
+  ['💡 Bio ideas', 'bio ideas'],
+  ['😄 Tell a joke', 'tell me a joke'],
+  ['❓ What can you do?', 'help'],
+];
+function renderAiChips() {
+  const el = $('ai-chips');
+  if (!el) return;
+  const isAi = activeChat && activeChat.kind === 'dm' && activeChat.peer === 'a4chand-ai';
+  el.classList.toggle('hidden', !isAi);
+  if (isAi) el.innerHTML = AI_CHIPS.map(([label, prompt]) => `<button class="ai-chip" onclick="sendAiPrompt('${prompt.replace(/'/g, '')}')">${label}</button>`).join('');
+}
+async function sendAiPrompt(prompt) {
+  if (!activeChat) return;
+  $('msg-input').value = prompt;
+  updateComposerButtons();
+  await sendText();
 }
 
 /* ================= status (24h) ================= */
@@ -1316,6 +1486,17 @@ async function uploadAvatar(e) {
     me.avatarUrl = d.url;
     $('settings-avatar').src = d.url;
     playSound('success'); toast('✅ Profile photo updated');
+  } catch (err) { toast('❌ ' + err.message); }
+}
+async function saveAiKey() {
+  const key = $('ai-key').value.trim();
+  try {
+    await api('/api/users/' + me.username, { method: 'PATCH', body: JSON.stringify({ aiApiKey: key }) });
+    const msg = $('ai-key-msg');
+    msg.textContent = key ? '✅ AI key saved (stored on the server, never shown again)' : '✅ AI key cleared — built-in AI still works';
+    msg.classList.remove('hidden');
+    $('ai-key').value = '';
+    playSound('success');
   } catch (err) { toast('❌ ' + err.message); }
 }
 async function saveProfile() {
@@ -1663,6 +1844,7 @@ function endCallCleanup() {
 
 /* ================= boot ================= */
 (async function boot() {
+  applyTheme(localStorage.getItem('a4chand_theme') || 'system');
   const st = $('sound-toggle'); if (st) st.checked = soundEnabled;
   if (!token) return; // show login screen
   try {

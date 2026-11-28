@@ -8,6 +8,7 @@ const { Pool } = require('pg');
 const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 
 const DATABASE_URL = process.env.DATABASE_URL || 'postgres://a4chand:a4chand-local@localhost:5432/a4chand';
 const isLocal = /localhost|127\.0\.0\.1/.test(DATABASE_URL);
@@ -35,7 +36,16 @@ async function init() {
      ON CONFLICT (username) DO NOTHING`,
     [ADMIN_USERNAME, 'A4CHAND', hash, 'Official admin of A4CHAND', '/logo.svg', Date.now()]
   );
-  // Default auto-reply + welcome texts (admin can edit both from the admin panel).
+  // Seed the built-in A4CHAND AI assistant (a bot contact, not a login account).
+  // Users message it like any contact; the server answers with the built-in
+  // assistant — no external API key needed for the basic version.
+  const aiHash = bcrypt.hashSync(crypto.randomUUID(), 10);
+  await pool.query(
+    `INSERT INTO users (username, display_name, password_hash, bio, avatar_url, role, verified, approved, banned, created_at, last_seen)
+     VALUES ($1, $2, $3, $4, $5, 'bot', TRUE, TRUE, FALSE, $6, $6)
+     ON CONFLICT (username) DO NOTHING`,
+    ['a4chand-ai', 'A4CHAND AI', aiHash, '✨ Built-in AI assistant — ask me anything, I draft replies and help you write messages.', '/logo.svg', Date.now()]
+  );
   await pool.query(
     `INSERT INTO app_settings (key, value) VALUES ('autoReply', $1)
      ON CONFLICT (key) DO NOTHING`,
