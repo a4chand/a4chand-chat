@@ -43,6 +43,33 @@ own logo (`public/logo.svg`: bold "A4" + gold crescent moon on violet), own UI.
   always loads everything fresh from the server on login; only the session
   token and the sound on/off preference live in `localStorage`.
 
+## V3 (2026-11-28) — screenshot-matched redesign
+Layout now follows the user's WhatsApp reference screenshots, with A4CHAND
+original branding kept (name, own logo/DP, teal/navy palette — no WhatsApp
+name/logo/icon):
+- **Home header** — A4CHAND + camera icon + 3-dot menu: New group, New
+  community, Broadcast lists, Linked devices, Starred, Read all, Settings,
+  Admin panel (admin only), Log out.
+- **Bottom navigation (mobile)** — Chats | Updates | Communities | Calls;
+  desktop keeps the sidebar tabs. Chat list has All / Unread / Favorites /
+  Groups filter chips and a ＋ new-chat button.
+- **Updates** — status (24h) feed. **Communities** — joined communities.
+  **Calls** — full call history (who, voice/video, time, missed/outgoing/
+  incoming) plus a people list to call from.
+- **Chat header** — back arrow, DP, name, last seen / online, video-call
+  icon, voice-call icon, 3-dot (contact info, star chat, mute, search).
+- **Composer order** — gift, typing field, ＋ attach (photo/video, camera,
+  emoji, view-once), camera, voice-note mic (send button appears when text
+  is typed). Voice notes send as `audio` messages.
+- **Messages** — Today / Yesterday / date separators, quoted replies,
+  quick reactions (👍 ❤️ 😂 😮 😢 🙏 😎 ＋), long-press (or right-click)
+  selection bar: reply, edit (own text), info (sent/delivered/seen time),
+  delete for me / everyone, forward, ⋮ more (star, copy).
+- **Call history API** — `GET/POST /api/calls` (per-user, server-side).
+- **Message API** — `POST /api/messages/:id/react` (toggle),
+  `POST /api/messages/:id/edit` (sender only), reply fields
+  (`replyTo`/`replyFrom`/`replyText`) on send.
+
 ## Run locally
 
 ```bash

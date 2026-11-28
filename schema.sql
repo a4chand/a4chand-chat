@@ -100,7 +100,23 @@ CREATE TABLE IF NOT EXISTS app_settings (
   value TEXT NOT NULL
 );
 
--- v2: delivery ticks + video quality/mute + push subscriptions (safe re-run)
+-- v3: message replies / reactions / edit + call history (safe re-run)
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_from TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_text TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS reactions TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS calls (
+  id           TEXT PRIMARY KEY,
+  username     TEXT NOT NULL,  -- the user this log row belongs to (caller or callee)
+  peer         TEXT NOT NULL,
+  kind         TEXT NOT NULL,  -- voice | video
+  direction    TEXT NOT NULL,  -- outgoing | incoming
+  status       TEXT NOT NULL,  -- completed | missed | declined
+  duration_sec INT NOT NULL DEFAULT 0,
+  created_at   BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_calls_user ON calls(username, created_at);
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS delivered_to TEXT[] NOT NULL DEFAULT '{}';
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS quality TEXT NOT NULL DEFAULT '';
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS muted BOOLEAN NOT NULL DEFAULT FALSE;

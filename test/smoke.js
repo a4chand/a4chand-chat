@@ -230,6 +230,36 @@ async function upload(token, filename) {
   r = await req('/api/admin/users', {}, adminTok);
   check('admin lists all users (ali, ahmed, a4chand)', r.ok && ['ali', 'ahmed', 'a4chand'].every((u) => (r.data.users || []).some((x) => x.username === u)));
 
+  // --- v3: reply + reaction + edit ---
+  r = await req('/api/messages', { method: 'POST', body: JSON.stringify({ to: 'ahmed', type: 'text', text: 'reply to this', replyTo: textMsgId, replyFrom: 'ali', replyText: 'Salam Ahmed! 😀🎉' }) }, aliTok);
+  check('v3 reply carries replyTo/replyFrom/replyText', r.status === 201 && r.data.message.replyTo === textMsgId && r.data.message.replyText.includes('Salam'), JSON.stringify(r.data.message));
+  const replyMsgId = r.data.message.id;
+  r = await req('/api/messages/' + replyMsgId + '/react', { method: 'POST', body: JSON.stringify({ emoji: '❤️' }) }, ahmedTok);
+  check('v3 react to message', r.ok && r.data.message.reactions && r.data.message.reactions.ahmed === '❤️', JSON.stringify(r.data));
+  r = await req('/api/messages/' + replyMsgId + '/react', { method: 'POST', body: JSON.stringify({ emoji: '❤️' }) }, ahmedTok);
+  check('v3 same emoji again removes reaction', r.ok && !(r.data.message.reactions || {}).ahmed);
+  r = await req('/api/messages/' + replyMsgId + '/edit', { method: 'POST', body: JSON.stringify({ text: 'reply to this (edited)' }) }, aliTok);
+  check('v3 sender edits own message (edited flag)', r.ok && r.data.message.text.includes('(edited)') && r.data.message.edited === true, JSON.stringify(r.data));
+  r = await req('/api/messages/' + replyMsgId + '/edit', { method: 'POST', body: JSON.stringify({ text: 'hacked' }) }, ahmedTok);
+  check('v3 non-sender cannot edit (403)', r.status === 403);
+
+  // --- v3: call history ---
+  r = await req('/api/calls', { method: 'POST', body: JSON.stringify({ peer: 'ahmed', kind: 'voice', direction: 'outgoing', status: 'missed', durationSec: 0 }) }, aliTok);
+  check('v3 log a missed outgoing call', r.status === 201 && !!r.data.id, JSON.stringify(r.data));
+  r = await req('/api/calls', {}, aliTok);
+  check('v3 call history lists the missed call', r.ok && (r.data.calls || []).some((c) => c.peer === 'ahmed' && c.status === 'missed' && c.kind === 'voice'), JSON.stringify(r.data));
+  r = await req('/api/calls', {}, ahmedTok);
+  check('v3 call history is per-user (ahmed sees none of ali\'s)', r.ok && !(r.data.calls || []).some((c) => c.peer === 'ahmed'));
+
+  // --- v3: voice-note (audio) message type ---
+  const afd = new FormData();
+  afd.append('file', new Blob([new Uint8Array([0, 1, 2, 3])], { type: 'audio/webm' }), 'note.webm');
+  const ares = await fetch(BASE + '/api/upload', { method: 'POST', headers: { Authorization: 'Bearer ' + aliTok }, body: afd });
+  const adata = await ares.json().catch(() => ({}));
+  check('v3 audio upload accepted', ares.status === 200 && adata.url && adata.url.startsWith('/uploads/'), JSON.stringify(adata));
+  r = await req('/api/messages', { method: 'POST', body: JSON.stringify({ to: 'ahmed', type: 'audio', mediaUrl: adata.url }) }, aliTok);
+  check('v3 voice-note audio message sends', r.status === 201 && r.data.message.type === 'audio', JSON.stringify(r.data));
+
   console.log(`\n== ${pass} passed, ${fail} failed ==`);
   process.exit(fail ? 1 : 0);
 })().catch((e) => { console.error('SMOKE CRASH:', e); process.exit(2); });

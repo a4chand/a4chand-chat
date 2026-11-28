@@ -47,6 +47,9 @@ const mapMsg = (r) => r ? {
   autoReply: !!r.auto_reply, deletedForEveryone: !!r.deleted_for_everyone,
   viewedBy: r.viewed_by || [], readBy: r.read_by || [], deliveredTo: r.delivered_to || [],
   deletedFor: r.deleted_for || [], quality: r.quality || '', muted: !!r.muted,
+  replyTo: r.reply_to || '', replyFrom: r.reply_from || '', replyText: r.reply_text || '',
+  reactions: (() => { try { return JSON.parse(r.reactions || '{}'); } catch (e) { return {}; } })(),
+  edited: !!r.edited,
   createdAt: Number(r.created_at),
 } : null;
 const mapStatus = (r) => r ? {
@@ -92,7 +95,7 @@ const storage = multer.diskStorage({
 });
 const mediaUpload = multer({
   storage, limits: { fileSize: 50 * 1024 * 1024 },
-  fileFilter: (req, file, cb) => /^(image|video)\//.test(file.mimetype) ? cb(null, true) : cb(new Error('Only images and videos are allowed')),
+  fileFilter: (req, file, cb) => /^(image|video|audio)\//.test(file.mimetype) ? cb(null, true) : cb(new Error('Only images, videos and voice notes are allowed')),
 });
 const avatarUpload = multer({
   storage, limits: { fileSize: 5 * 1024 * 1024 },
@@ -445,7 +448,7 @@ app.get('/api/messages/:chatId', auth, async (req, res, next) => {
 
 app.post('/api/messages', auth, async (req, res, next) => {
   try {
-    const { to, groupId, type, text, mediaUrl, gift, viewOnce, quality, muted } = req.body || {};
+    const { to, groupId, type, text, mediaUrl, gift, viewOnce, quality, muted, replyTo, replyFrom, replyText } = req.body || {};
     const from = req.user.username;
     let chatId, recipients = [];
     if (groupId) {
@@ -462,9 +465,9 @@ app.post('/api/messages', auth, async (req, res, next) => {
       chatId = chatIdFor(from, peer);
       recipients = [peer];
     }
-    const mtype = ['text', 'image', 'video', 'gift'].includes(type) ? type : 'text';
+    const mtype = ['text', 'image', 'video', 'gift', 'audio'].includes(type) ? type : 'text';
     if (mtype === 'text' && !String(text || '').trim()) return res.status(400).json({ error: 'Message text is empty' });
-    if ((mtype === 'image' || mtype === 'video') && !mediaUrl) return res.status(400).json({ error: 'No media attached' });
+    if ((mtype === 'image' || mtype === 'video' || mtype === 'audio') && !mediaUrl) return res.status(400).json({ error: 'No media attached' });
     // Ticks: delivered at send-time ONLY if the recipient is online right now.
     // Offline recipient => single grey tick until they come online / open the chat.
     const deliveredTo = recipients.filter((r) => onlineUsers[r]);
@@ -477,11 +480,13 @@ app.post('/api/messages', auth, async (req, res, next) => {
       viewedBy: [], readBy: [from], deliveredTo, deletedFor: [],
       quality: ['Full HD', 'Standard', 'Data saver'].includes(quality) ? quality : '',
       muted: !!muted, createdAt: now(),
+      replyTo: replyTo || '', replyFrom: replyFrom || '', replyText: String(replyText || '').slice(0, 500),
+      reactions: {}, edited: false,
     };
     await pool.query(
-      `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, delivered_to, deleted_for, quality, muted, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
-      [m.id, m.chatId, m.from, m.type, m.text, m.mediaUrl, m.gift, m.viewOnce, false, false, [], [from], deliveredTo, [], m.quality, m.muted, m.createdAt]);
+      `INSERT INTO messages (id, chat_id, sender, type, text, media_url, gift, view_once, auto_reply, deleted_for_everyone, viewed_by, read_by, delivered_to, deleted_for, quality, muted, created_at, reply_to, reply_from, reply_text, reactions, edited)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'{}',FALSE)`,
+      [m.id, m.chatId, m.from, m.type, m.text, m.mediaUrl, m.gift, m.viewOnce, false, false, [], [from], deliveredTo, [], m.quality, m.muted, m.createdAt, m.replyTo, m.replyFrom, m.replyText]);
     recipients.forEach((r) => io.to(r).emit('message:new', { message: m }));
     if (deliveredTo.length) io.to(from).emit('message:delivered', { chatId, by: deliveredTo[0], messageId: m.id });
     io.to(from).emit('message:sent', { message: m });
@@ -551,6 +556,78 @@ app.post('/api/messages/:id/delete', auth, async (req, res, next) => {
       `UPDATE messages SET deleted_for = array_append(deleted_for, $2) WHERE id=$1 AND NOT ($2 = ANY(deleted_for))`,
       [m.id, me]);
     res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
+// ---------- reactions / edit (v3) ----------
+app.post('/api/messages/:id/react', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM messages WHERE id=$1', [req.params.id]);
+    const m = mapMsg(rows[0]);
+    if (!m) return res.status(404).json({ error: 'Message not found' });
+    if (!(await canAccessChat(m.chatId, req.user.username))) return res.status(403).json({ error: 'No access to this chat' });
+    const emoji = String((req.body || {}).emoji || '').slice(0, 8);
+    if (!emoji) return res.status(400).json({ error: 'No emoji' });
+    const reactions = { ...(m.reactions || {}) };
+    if (reactions[req.user.username] === emoji) delete reactions[req.user.username];
+    else reactions[req.user.username] = emoji;
+    await pool.query('UPDATE messages SET reactions=$2 WHERE id=$1', [m.id, JSON.stringify(reactions)]);
+    const fresh = await pool.query('SELECT * FROM messages WHERE id=$1', [req.params.id]);
+    const out = mapMsg(fresh.rows[0]);
+    const targets = m.chatId.startsWith('group:')
+      ? (await getGroup(m.chatId.slice(6)) || { members: [] }).members
+      : [otherParty(m.chatId, req.user.username), req.user.username];
+    targets.forEach((t) => io.to(t).emit('message:reacted', { message: out }));
+    res.json({ ok: true, message: out });
+  } catch (e) { next(e); }
+});
+
+app.post('/api/messages/:id/edit', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query('SELECT * FROM messages WHERE id=$1', [req.params.id]);
+    const m = mapMsg(rows[0]);
+    if (!m) return res.status(404).json({ error: 'Message not found' });
+    if (m.from !== req.user.username) return res.status(403).json({ error: 'Only the sender can edit' });
+    if (m.type !== 'text' || m.deletedForEveryone) return res.status(400).json({ error: 'Only your own text messages can be edited' });
+    const text = String((req.body || {}).text || '').trim().slice(0, 4000);
+    if (!text) return res.status(400).json({ error: 'Message text is empty' });
+    await pool.query('UPDATE messages SET text=$2, edited=TRUE WHERE id=$1', [m.id, text]);
+    const fresh = await pool.query('SELECT * FROM messages WHERE id=$1', [req.params.id]);
+    const out = mapMsg(fresh.rows[0]);
+    const targets = m.chatId.startsWith('group:')
+      ? (await getGroup(m.chatId.slice(6)) || { members: [] }).members
+      : [otherParty(m.chatId, req.user.username), req.user.username];
+    targets.forEach((t) => io.to(t).emit('message:edited', { message: out }));
+    res.json({ ok: true, message: out });
+  } catch (e) { next(e); }
+});
+
+// ---------- call history (v3) ----------
+app.get('/api/calls', auth, async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      'SELECT * FROM calls WHERE username=$1 ORDER BY created_at DESC LIMIT 100', [req.user.username]);
+    res.json({ calls: rows.map((r) => ({
+      id: r.id, peer: r.peer, kind: r.kind, direction: r.direction, status: r.status,
+      durationSec: r.duration_sec, createdAt: Number(r.created_at),
+    })) });
+  } catch (e) { next(e); }
+});
+app.post('/api/calls', auth, async (req, res, next) => {
+  try {
+    const b = req.body || {};
+    const peer = norm(b.peer);
+    if (!peer || peer === req.user.username) return res.status(400).json({ error: 'Invalid peer' });
+    if (!(await getUser(peer))) return res.status(404).json({ error: 'User not found' });
+    const kind = b.kind === 'video' ? 'video' : 'voice';
+    const direction = b.direction === 'incoming' ? 'incoming' : 'outgoing';
+    const status = ['completed', 'missed', 'declined'].includes(b.status) ? b.status : 'completed';
+    const durationSec = Math.max(0, parseInt(b.durationSec, 10) || 0);
+    const id = uid();
+    await pool.query(
+      'INSERT INTO calls (id, username, peer, kind, direction, status, duration_sec, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+      [id, req.user.username, peer, kind, direction, status, durationSec, now()]);
+    res.status(201).json({ ok: true, id });
   } catch (e) { next(e); }
 });
 

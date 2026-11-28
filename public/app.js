@@ -13,6 +13,19 @@ let typingTimer = null;
 let notifOn = localStorage.getItem('a4chand_notif') !== 'off';
 let presenceMap = {}; // username -> {online, lastSeen}
 let pendingMedia = null; // {file, kind, objectUrl, blob}
+let chatFilter = 'all';
+let selectedMsg = null;      // message selected by long-press
+let replyToMsg = null;       // message being replied to
+let callHistory = [];
+let callLog = null;          // {peer, kind, direction, startedAt, logged}
+let mutedChats = new Set(JSON.parse(localStorage.getItem('a4chand_muted') || '[]'));
+let favChats = new Set(JSON.parse(localStorage.getItem('a4chand_favs') || '[]'));
+let starredMsgs = JSON.parse(localStorage.getItem('a4chand_starred') || '[]');
+let vnStream = null, vnRecorder = null, vnChunks = [], vnStart = 0, vnTimer = null;
+const REACT_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '😎'];
+function persistSet(key, set) { try { localStorage.setItem(key, JSON.stringify([...set])); } catch (e) {} }
+function isFav(chatId) { return favChats.has(chatId); }
+function isMuted(chatId) { return mutedChats.has(chatId); }
 let lastUnread = 0;
 
 /* ================= sounds (WebAudio, built-in, no files) ================= */
@@ -216,11 +229,12 @@ async function enterApp(user) {
   registerPush();
   api('/api/notifications/unread').then((d) => { lastUnread = d.unread || 0; }).catch(() => {});
   connectSocket();
+  updateComposerButtons();
   await loadAll();
   playSound('success');
 }
 async function loadAll() {
-  await Promise.all([loadChats(), loadContacts(), loadGroups(), loadCommunities(), loadStatusFeed()]);
+  await Promise.all([loadChats(), loadContacts(), loadGroups(), loadCommunities(), loadStatusFeed(), loadCalls()]);
   if (me.role === 'admin') loadAdmin();
 }
 
@@ -269,7 +283,7 @@ function connectSocket() {
     renderMessages(); loadChats();
   });
   socket.on('call:ringing', () => { $('call-status').textContent = '📞 Ringing…'; });
-  socket.on('call:unavailable', () => { toast('📵 That person is offline — call could not connect.'); endCallCleanup(); });
+  socket.on('call:unavailable', () => { toast('📵 That person is offline — call could not connect.'); if (callLog) { callLog.status = 'missed'; logCall(); } endCallCleanup(); });
   socket.on('status:new', () => loadStatusFeed());
   socket.on('group:updated', () => { loadGroups(); loadChats(); });
   socket.on('approved', () => toast('✅ Your account was approved by A4CHAND — you can log in now!'));
@@ -277,9 +291,18 @@ function connectSocket() {
   socket.on('removed', () => { toast('⛔ Your account was removed by the admin.'); setTimeout(doLogout, 2000); });
   socket.on('call:incoming', ({ from, kind }) => onIncomingCall(from, kind));
   socket.on('call:accepted', () => onCallAccepted());
-  socket.on('call:declined', () => { toast('📵 Call declined'); endCallCleanup(); });
+  socket.on('call:declined', () => { toast('📵 Call declined'); if (callLog) { callLog.status = 'declined'; logCall(); } endCallCleanup(); });
   socket.on('call:ended', () => { toast('📵 Call ended'); endCallCleanup(); });
   socket.on('call:signal', ({ from, data }) => onCallSignal(from, data));
+  socket.on('message:reacted', ({ message }) => {
+    const m = activeMessages.find((x) => x.id === message.id);
+    if (m) { Object.assign(m, message); renderMessages(); }
+  });
+  socket.on('message:edited', ({ message }) => {
+    const m = activeMessages.find((x) => x.id === message.id);
+    if (m) { Object.assign(m, message); renderMessages(); }
+    loadChats();
+  });
 }
 function updatePresenceUI(username) {
   const pres = presenceMap[username];
@@ -303,7 +326,8 @@ function onIncomingMessage(m) {
     api('/api/messages/' + encodeURIComponent(m.chatId), {}).catch(() => {});
     playSound('receive');
   } else {
-    playSound('receive');
+    if (!isMuted(m.chatId)) playSound('receive');
+    if (isMuted(m.chatId)) { loadChats(); return; }
     const senderName = m.from === 'a4chand' ? 'A4CHAND ✔' : m.from;
     const preview = m.type === 'text' ? m.text : (m.type === 'gift' ? '🎁 sent a gift' : (m.viewOnce ? '👁️ view-once ' + m.type : '📎 ' + m.type));
     notify('💬 ' + senderName, preview.slice(0, 80), () => openChatById(m.chatId));
@@ -323,13 +347,32 @@ document.addEventListener('click', (e) => {
 });
 function menuGo(what) {
   $('main-menu').classList.add('hidden');
+  playSound('tap');
   if (what === 'logout') { doLogout(); return; }
   if (what === 'newgroup') { openGroupComposer(); return; }
+  if (what === 'newcommunity') { openCommunityComposer(); return; }
+  if (what === 'broadcast') { openBroadcastComposer(); return; }
+  if (what === 'linked') { showLinkedDevices(); return; }
+  if (what === 'starred') { showStarred(); return; }
+  if (what === 'readall') { readAllChats(); return; }
   if (what === 'admin') { switchTab('admin'); return; }
   switchTab('settings');
-  if (what === 'profile') setTimeout(() => { const el = $('set-display'); if (el) el.focus(); }, 150);
+}
+function focusSearch() {
+  switchTab('chats');
+  const el = $('search-input');
+  if (el) { el.focus(); el.scrollIntoView({ block: 'nearest' }); }
+  toast('🔍 Type the exact username, then tap ＋ Add person');
+}
+function setChatFilter(f) {
+  chatFilter = f;
+  document.querySelectorAll('#filter-chips .chip[data-filter]').forEach((c) =>
+    c.classList.toggle('active', c.dataset.filter === f));
+  loadChats();
+  playSound('tap');
 }
 function closeChat() {
+  exitSelection();
   activeChat = null;
   document.body.classList.remove('chat-open');
   $('chat-view').classList.add('hidden');
@@ -338,12 +381,19 @@ function closeChat() {
 
 /* ================= tabs ================= */
 function switchTab(name) {
+  if (name === 'status') name = 'updates'; // old name -> Updates tab
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
-  ['chats', 'status', 'groups', 'communities', 'contacts', 'admin', 'settings'].forEach((n) =>
-    $('panel-' + n).classList.toggle('hidden', n !== name));
+  document.querySelectorAll('.bn-item').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
+  ['chats', 'updates', 'groups', 'communities', 'calls', 'contacts', 'admin', 'settings'].forEach((n) => {
+    const el = $('panel-' + n);
+    if (el) el.classList.toggle('hidden', n !== name);
+  });
   playSound('open');
   if (name === 'admin') loadAdmin();
-  if (name === 'status') loadStatusFeed();
+  if (name === 'updates') loadStatusFeed();
+  if (name === 'calls') loadCalls();
+  if (name === 'communities') loadCommunities();
+  if (name === 'groups') loadGroups();
 }
 
 /* ================= search + add person ================= */
@@ -411,18 +461,27 @@ async function loadChats() {
   const badge = $('badge-chats');
   badge.textContent = totalUnread;
   badge.classList.toggle('hidden', !totalUnread);
-  $('chat-list').innerHTML = chats.length ? chats.map((c) => {
+  const mb = $('badge-chats-mobile');
+  if (mb) { mb.textContent = totalUnread; mb.classList.toggle('hidden', !totalUnread); }
+  let list = chats;
+  if (chatFilter === 'unread') list = list.filter((c) => (c.unread || 0) > 0);
+  else if (chatFilter === 'favorites') list = list.filter((c) => isFav(c.chatId));
+  else if (chatFilter === 'groups') list = list.filter((c) => c.kind === 'group');
+  const emptyFor = { unread: 'No unread chats.', favorites: 'No favourite chats yet — long-press a chat header ★ to star it.', groups: 'No groups yet. Create one from the 3-dot menu → New group.' };
+  $('chat-list').innerHTML = list.length ? list.map((c) => {
     const isGroup = c.kind === 'group';
     const name = isGroup ? c.group.name : displayNameOf(c.user, savedNameFor(c.peer));
     const sub = lastPreview(c.lastMessage);
+    const pres = !isGroup && presenceMap[c.peer];
+    const subText = pres && pres.online ? '🟢 online' : sub;
     return `<div class="list-item ${activeChat && activeChat.chatId === c.chatId ? 'active' : ''}" data-peer="${esc(c.peer || '')}" onclick="openChatById('${esc(c.chatId)}')">
       <img src="${isGroup ? (c.group.avatarUrl || defaultGroupAvatar(c.group.name)) : avatarFor(c.user)}" class="avatar">
-      <div class="li-body"><div class="li-name">${isGroup ? '👥 ' + esc(name) : esc(name) + tick(c.user) + adminTag(c.user)}</div>
-      <div class="li-sub">${esc(sub)}</div></div>
+      <div class="li-body"><div class="li-name">${isFav(c.chatId) ? '📌 ' : ''}${isGroup ? '👥 ' + esc(name) : esc(name) + tick(c.user) + adminTag(c.user)}</div>
+      <div class="li-sub">${esc(subText)}</div></div>
       <div style="text-align:right">${c.lastMessage ? `<div class="li-time">${timeStr(c.lastMessage.createdAt)}</div>` : ''}
-      ${c.unread ? `<span class="unread-dot">${c.unread}</span>` : ''}</div>
+      ${c.unread ? `<span class="unread-dot">${c.unread}</span>` : ''}${isMuted(c.chatId) ? '<div class="li-time">🔕</div>' : ''}</div>
     </div>`;
-  }).join('') : '<p class="hint" style="padding:10px">No chats yet. Search a username above (＋) to add a person and start chatting.</p>';
+  }).join('') : '<p class="hint" style="padding:10px">' + (chats.length ? emptyFor[chatFilter] : 'No chats yet. Search a username above (＋) to add a person and start chatting.') + '</p>';
 }
 function savedNameFor(username) {
   const c = contacts.find((x) => x.username === username);
@@ -473,7 +532,11 @@ function renderChatHeader() {
     const u = activeChat.user;
     $('chat-avatar').src = avatarFor(u);
     $('chat-name').innerHTML = esc(displayNameOf(u, savedNameFor(activeChat.peer))) + tick(u) + adminTag(u);
-    $('chat-sub').textContent = u ? ('@' + u.username + (u.online ? ' • 🟢 online' : (u.lastSeen ? ' • last seen ' + dateStr(u.lastSeen) : ''))) : '';
+    $('chat-sub').textContent = u ? (u.online ? 'online' : (u.lastSeen ? 'last seen ' + dateStr(u.lastSeen) : '@' + u.username)) : '';
+    const starBtn = $('chat-menu-star');
+    if (starBtn) starBtn.textContent = isFav(activeChat.chatId) ? '📌 Unstar this chat' : '⭐ Star this chat';
+    const muteBtn = $('chat-menu-mute');
+    if (muteBtn) muteBtn.textContent = isMuted(activeChat.chatId) ? '🔔 Unmute notifications' : '🔕 Mute notifications';
   }
 }
 async function loadMessages() {
@@ -483,31 +546,193 @@ async function loadMessages() {
   renderMessages();
   loadChats();
 }
+function dayLabel(ts) {
+  const d = new Date(ts), nowD = new Date();
+  const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const yest = new Date(nowD); yest.setDate(yest.getDate() - 1);
+  if (sameDay(d, nowD)) return 'Today';
+  if (sameDay(d, yest)) return 'Yesterday';
+  return d.toLocaleDateString([], { day: 'numeric', month: 'long', year: 'numeric' });
+}
+function reactionsHtml(m) {
+  const r = m.reactions || {};
+  const counts = {};
+  Object.values(r).forEach((e) => { counts[e] = (counts[e] || 0) + 1; });
+  const keys = Object.keys(counts);
+  if (!keys.length) return '';
+  return '<div class="reactions">' + keys.map((e) => `<span class="react-chip" onclick="event.stopPropagation();reactTo('${m.id}','${e}')">${e} ${counts[e]}</span>`).join('') + '</div>';
+}
 function renderMessages() {
   const box = $('messages');
+  let lastDay = '';
   box.innerHTML = activeMessages.map((m) => {
     const mine = m.from === me.username;
     const senderName = activeChat.kind === 'group' && !mine ? esc(m.from) : '';
+    const day = dayLabel(m.createdAt);
+    const sep = day !== lastDay ? `<div class="date-pill">${day}</div>` : '';
+    lastDay = day;
+    const sel = selectedMsg === m.id ? ' selected' : '';
+    const quote = m.replyTo ? `<div class="quote"><div class="quote-from">${esc(m.replyFrom === me.username ? 'You' : (m.replyFrom || ''))}</div><div class="quote-text">${esc(m.replyText || '')}</div></div>` : '';
     if (m.deletedForEveryone) {
-      return `<div class="msg ${mine ? 'me' : 'them'} deleted">🚫 This message was deleted<div class="meta">${timeStr(m.createdAt)}</div></div>`;
+      return sep + `<div class="msg ${mine ? 'me' : 'them'} deleted${sel}" data-msg="${m.id}">🚫 This message was deleted<div class="meta">${timeStr(m.createdAt)}</div></div>`;
     }
     let body = '';
-    if (m.type === 'text') body = esc(m.text);
+    if (m.type === 'text') body = esc(m.text) + (m.edited ? ' <span class="edited-tag">(edited)</span>' : '');
     else if (m.type === 'gift') body = `<div class="gift-big">${esc(m.gift)}</div><div class="gift-label">🎁 Gift sent</div>${m.text ? esc(m.text) : ''}`;
+    else if (m.type === 'audio') body = `<audio class="chat-audio" src="${esc(m.mediaUrl)}" controls preload="metadata"></audio>${m.text ? '<div>' + esc(m.text) + '</div>' : ''}`;
     else if (m.viewOnce) {
       const viewed = (m.viewedBy || []).length > 0;
       if (viewed) body = '👁️ Viewed once — disappeared';
       else if (mine) body = mediaHtml(m) + '<div class="meta">👁️ view-once • not opened yet</div>';
       else body = `<button class="view-once-cover" onclick="openViewOnce('${m.id}')">👁️<br>View once ${m.type}<br><small>tap to open — disappears after</small></button>`;
     } else body = mediaHtml(m) + (m.text ? '<div>' + esc(m.text) + '</div>' : '');
-    return `<div class="msg ${mine ? 'me' : 'them'}">
+    return sep + `<div class="msg ${mine ? 'me' : 'them'}${sel}" data-msg="${m.id}">
       ${senderName ? `<div class="sender">${senderName}</div>` : ''}
-      ${body}
+      ${quote}${body}
       <div class="meta">${timeStr(m.createdAt)}${mine ? tickHtml(m) : ''}${m.autoReply ? ' • auto-reply' : ''}${m.quality ? ' • ' + esc(m.quality) : ''}${m.muted ? ' • 🔇 muted' : ''}</div>
-      <button class="del-btn" onclick="askDelete('${m.id}', ${mine})">🗑 Delete</button>
+      ${reactionsHtml(m)}
     </div>`;
   }).join('');
   box.scrollTop = box.scrollHeight;
+  bindLongPress();
+}
+function bindLongPress() {
+  document.querySelectorAll('#messages .msg[data-msg]').forEach((el) => {
+    el.oncontextmenu = (e) => { e.preventDefault(); enterSelection(el.dataset.msg); };
+    let timer = null;
+    el.ontouchstart = () => { timer = setTimeout(() => enterSelection(el.dataset.msg), 550); };
+    el.ontouchend = () => { if (timer) clearTimeout(timer); };
+    el.ontouchmove = () => { if (timer) clearTimeout(timer); };
+    el.onclick = () => { if (selectedMsg) enterSelection(el.dataset.msg); };
+  });
+}
+function enterSelection(id) {
+  selectedMsg = id;
+  const m = activeMessages.find((x) => x.id === id);
+  $('chat-header').classList.add('hidden');
+  $('select-bar').classList.remove('hidden');
+  $('sel-count').textContent = '1';
+  $('sel-edit-btn').style.display = (m && m.from === me.username && m.type === 'text' && !m.deletedForEveryone) ? '' : 'none';
+  $('react-bar').innerHTML = REACT_EMOJIS.map((e) => `<button onclick="reactTo('${id}','${e}')">${e}</button>`).join('') +
+    `<button class="react-plus" onclick="reactTo('${id}','pick')">＋</button>`;
+  $('react-bar').classList.remove('hidden');
+  renderMessages();
+  playSound('tap');
+}
+function exitSelection() {
+  selectedMsg = null;
+  $('select-bar').classList.add('hidden');
+  $('chat-header').classList.remove('hidden');
+  $('react-bar').classList.add('hidden');
+  renderMessages();
+}
+function selMsg() { return activeMessages.find((x) => x.id === selectedMsg); }
+function selReply() {
+  const m = selMsg(); if (!m) return;
+  replyToMsg = m;
+  const rp = $('reply-preview');
+  rp.innerHTML = `<div class="quote"><div class="quote-from">${esc(m.from === me.username ? 'You' : m.from)}</div><div class="quote-text">${esc(m.type === 'text' ? m.text : (m.type === 'gift' ? '🎁 Gift' : m.type))}</div></div><button class="btn-ghost" onclick="cancelReply()">✖</button>`;
+  rp.classList.remove('hidden');
+  exitSelection();
+  $('msg-input').focus();
+}
+function cancelReply() { replyToMsg = null; $('reply-preview').classList.add('hidden'); }
+async function reactTo(id, emoji) {
+  if (emoji === 'pick') { togglePicker('emoji-picker'); $('emoji-picker').dataset.reactTo = id; return; }
+  try {
+    await api('/api/messages/' + id + '/react', { method: 'POST', body: JSON.stringify({ emoji }) });
+    const m = activeMessages.find((x) => x.id === id);
+    if (m) {
+      const r = { ...(m.reactions || {}) };
+      if (r[me.username] === emoji) delete r[me.username]; else r[me.username] = emoji;
+      m.reactions = r;
+    }
+    playSound('tap'); renderMessages();
+  } catch (err) { toast('❌ ' + err.message); }
+}
+async function selEdit() {
+  const m = selMsg(); if (!m) return;
+  const text = prompt('Edit message:', m.text);
+  if (text === null || !text.trim() || text === m.text) { exitSelection(); return; }
+  try {
+    await api('/api/messages/' + m.id + '/edit', { method: 'POST', body: JSON.stringify({ text: text.trim() }) });
+    m.text = text.trim(); m.edited = true;
+    playSound('success'); toast('✅ Message edited');
+  } catch (err) { toast('❌ ' + err.message); }
+  exitSelection(); renderMessages();
+}
+function selInfo() {
+  const m = selMsg(); if (!m) return;
+  const peer = activeChat && activeChat.kind === 'dm' ? activeChat.peer : null;
+  const delivered = peer ? (m.deliveredTo || []).includes(peer) : (m.deliveredTo || []).length > 0;
+  const seen = peer ? (m.readBy || []).includes(peer) : (m.readBy || []).length > 1;
+  const card = $('modal-card');
+  card.innerHTML = `<h3>ℹ️ Message info</h3>
+    <p>📤 <b>Sent:</b> ${dateStr(m.createdAt)}</p>
+    <p>📬 <b>Delivered:</b> ${delivered ? 'Yes' : 'Not yet'}</p>
+    <p>👁️ <b>Seen:</b> ${seen ? 'Yes' : 'Not yet'}</p>
+    ${m.edited ? '<p>✏️ Edited</p>' : ''}
+    <div class="row"><button class="btn-ghost" onclick="closeModal()">Close</button></div>`;
+  $('modal').classList.remove('hidden');
+  playSound('open');
+}
+function selDelete() {
+  const m = selMsg(); if (!m) return;
+  exitSelection();
+  askDelete(m.id, m.from === me.username);
+}
+function selForward() {
+  const m = selMsg(); if (!m) return;
+  exitSelection();
+  const targets = chats.filter((c) => c.chatId !== activeChat.chatId);
+  if (!targets.length) { toast('No other chat to forward to yet.'); return; }
+  const card = $('modal-card');
+  card.innerHTML = `<h3>➡️ Forward to…</h3>
+    <div class="row" style="justify-content:flex-start;flex-direction:column;align-items:stretch">
+    ${targets.map((c) => `<button class="btn-primary" style="text-align:left" onclick="doForward('${m.id}','${esc(c.chatId)}','${esc(c.kind)}')">${c.kind === 'group' ? '👥 ' + esc(c.group.name) : '👤 ' + esc(displayNameOf(c.user, savedNameFor(c.peer)))}</button>`).join('')}
+    <button class="btn-ghost" onclick="closeModal()">Cancel</button></div>`;
+  $('modal').classList.remove('hidden');
+  playSound('open');
+}
+async function doForward(msgId, chatId, kind) {
+  const m = activeMessages.find((x) => x.id === msgId);
+  closeModal();
+  if (!m) return;
+  const saved = activeChat;
+  try {
+    const body = { type: m.type, text: m.text, mediaUrl: m.mediaUrl, gift: m.gift, quality: m.quality, muted: m.muted };
+    if (kind === 'group') body.groupId = chatId.slice(6);
+    else body.to = chatId.split('|').find((x) => x !== me.username);
+    await api('/api/messages', { method: 'POST', body: JSON.stringify(body) });
+    playSound('success'); toast('✅ Forwarded');
+    if (saved && saved.chatId === activeChat.chatId) loadMessages();
+    loadChats();
+  } catch (err) { toast('❌ ' + err.message); }
+}
+function selMore() {
+  const m = selMsg(); if (!m) return;
+  const card = $('modal-card');
+  card.innerHTML = `<h3>⋮ More</h3>
+    <div class="row" style="justify-content:flex-start;flex-direction:column;align-items:stretch">
+      <button class="btn-primary" onclick="starMessage('${m.id}')">⭐ Star this message</button>
+      <button class="btn-primary" onclick="copyMessage('${m.id}')">📋 Copy text</button>
+      <button class="btn-ghost" onclick="closeModal()">Cancel</button></div>`;
+  $('modal').classList.remove('hidden');
+}
+function starMessage(id) {
+  const m = activeMessages.find((x) => x.id === id);
+  if (!m) return;
+  if (!starredMsgs.some((x) => x.id === id)) {
+    starredMsgs.push({ id, from: m.from, text: m.type === 'text' ? m.text : m.type, createdAt: m.createdAt });
+    try { localStorage.setItem('a4chand_starred', JSON.stringify(starredMsgs)); } catch (e) {}
+    toast('⭐ Message starred');
+  }
+  closeModal(); exitSelection();
+}
+function copyMessage(id) {
+  const m = activeMessages.find((x) => x.id === id);
+  if (m && m.text) { navigator.clipboard && navigator.clipboard.writeText(m.text); toast('📋 Copied'); }
+  closeModal(); exitSelection();
 }
 function tickHtml(m) {
   // 1 grey tick = sent (recipient offline), 2 grey = delivered, 2 blue = seen.
@@ -524,6 +749,7 @@ function tickHtml(m) {
   return ' <span class="ticks">✓</span>';
 }
 function mediaHtml(m) {
+  if (m.type === 'audio') return `<audio class="chat-audio" src="${esc(m.mediaUrl)}" controls preload="metadata"></audio>`;
   if (m.type === 'image') return `<img class="chat-media" src="${esc(m.mediaUrl)}" alt="image">`;
   if (m.type === 'video') return `<video class="chat-media" src="${esc(m.mediaUrl)}" controls preload="metadata"${m.muted ? ' muted' : ''}></video>`;
   return '';
@@ -540,20 +766,34 @@ async function openViewOnce(id) {
 }
 function onMsgKey(e) { if (e.key === 'Enter') sendText(); }
 function onTyping() {
+  updateComposerButtons();
   if (!activeChat || activeChat.kind !== 'dm' || !socket) return;
   socket.emit('typing', { to: activeChat.peer, isTyping: true });
   clearTimeout(typingTimer);
   typingTimer = setTimeout(() => socket.emit('typing', { to: activeChat.peer, isTyping: false }), 1500);
+}
+function updateComposerButtons() {
+  const hasText = !!($('msg-input').value || '').trim();
+  $('send-btn').classList.toggle('hidden', !hasText);
+  $('mic-btn').classList.toggle('hidden', hasText);
 }
 async function sendText() {
   const inp = $('msg-input');
   const text = inp.value.trim();
   if (!text || !activeChat) return;
   inp.value = '';
+  updateComposerButtons();
   await sendMessage({ type: 'text', text });
+  cancelReply();
 }
 async function sendMessage(payload) {
   if (!activeChat) return;
+  if (replyToMsg) {
+    payload.replyTo = replyToMsg.id;
+    payload.replyFrom = replyToMsg.from;
+    payload.replyText = replyToMsg.type === 'text' ? replyToMsg.text
+      : replyToMsg.type === 'gift' ? '🎁 Gift' : replyToMsg.type;
+  }
   const body = activeChat.kind === 'group'
     ? { ...payload, groupId: activeChat.group.id }
     : { ...payload, to: activeChat.peer };
@@ -576,7 +816,8 @@ function openMediaSheet(file) {
   const kind = file.type.startsWith('image/') ? 'image' : 'video';
   pendingMedia = { file, kind, objectUrl: URL.createObjectURL(file) };
   $('sheet-caption').value = '';
-  $('sheet-once').checked = $('view-once').checked;
+  const ao = $('attach-once');
+  $('sheet-once').checked = ao ? ao.checked : false;
   $('sheet-size').textContent = (file.size / 1048576).toFixed(1) + ' MB • ' + file.name;
   const v = $('sheet-video'), img = $('sheet-image');
   if (kind === 'video') {
@@ -616,8 +857,8 @@ async function sendMedia(file, kind, opts) {
     const res = await fetch('/api/upload', { method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: fd });
     const d = await res.json();
     if (!res.ok) throw new Error(d.error || 'Upload failed');
-    await sendMessage({ type: kind, mediaUrl: d.url, text: opts.caption || '', viewOnce: opts.viewOnce !== undefined ? opts.viewOnce : $('view-once').checked, quality: opts.quality || '', muted: !!opts.muted });
-    $('view-once').checked = false;
+    await sendMessage({ type: kind, mediaUrl: d.url, text: opts.caption || '', viewOnce: !!opts.viewOnce, quality: opts.quality || '', muted: !!opts.muted });
+    const ao = $('attach-once'); if (ao) ao.checked = false;
   } catch (err) { toast('❌ ' + err.message); }
 }
 function askDelete(id, mine) {
@@ -677,6 +918,92 @@ async function addGroupMember() {
   } catch (err) { toast('❌ ' + err.message); }
 }
 
+/* ================= chat 3-dot menu ================= */
+function toggleChatMenu(e) {
+  e.stopPropagation();
+  $('chat-menu').classList.toggle('hidden');
+  playSound('tap');
+}
+document.addEventListener('click', (e) => {
+  const m = $('chat-menu');
+  if (m && !m.classList.contains('hidden') && !e.target.closest('.menu-wrap')) m.classList.add('hidden');
+});
+function chatMenuGo(what) {
+  $('chat-menu').classList.add('hidden');
+  if (!activeChat) return;
+  if (what === 'info') { showChatInfo(); return; }
+  if (what === 'star') {
+    if (isFav(activeChat.chatId)) favChats.delete(activeChat.chatId);
+    else favChats.add(activeChat.chatId);
+    persistSet('a4chand_favs', favChats);
+    toast(isFav(activeChat.chatId) ? '📌 Chat starred (see Favorites filter)' : 'Chat unstarred');
+    renderChatHeader(); loadChats();
+    return;
+  }
+  if (what === 'mute') {
+    if (isMuted(activeChat.chatId)) mutedChats.delete(activeChat.chatId);
+    else mutedChats.add(activeChat.chatId);
+    persistSet('a4chand_muted', mutedChats);
+    toast(isMuted(activeChat.chatId) ? '🔕 Chat muted' : '🔔 Chat unmuted');
+    renderChatHeader(); loadChats();
+    return;
+  }
+  if (what === 'search') {
+    const q = prompt('Search this chat for:');
+    if (!q) return;
+    const found = activeMessages.filter((m) => (m.text || '').toLowerCase().includes(q.toLowerCase()));
+    toast(found.length ? `🔍 ${found.length} message(s) contain “${q}”` : `🔍 Nothing found for “${q}”`);
+  }
+}
+
+/* ================= attach sheet (+) ================= */
+function openAttachSheet() {
+  if (!activeChat) { toast('Open a chat first.'); return; }
+  $('attach-sheet').classList.remove('hidden');
+  playSound('open');
+}
+function attachPickFile() { $('attach-sheet').classList.add('hidden'); document.getElementById('file-input').click(); }
+function attachCamera() { $('attach-sheet').classList.add('hidden'); openCameraRecorder(); }
+function attachEmoji() { $('attach-sheet').classList.add('hidden'); togglePicker('emoji-picker'); }
+
+/* ================= voice notes ================= */
+async function toggleVoiceNote() {
+  if (vnRecorder && vnRecorder.state === 'recording') { stopVoiceNote(true); return; }
+  if (!activeChat) { toast('Open a chat first, then record.'); return; }
+  try {
+    vnStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) { toast('❌ Cannot access microphone: ' + e.message); return; }
+  vnChunks = [];
+  try { vnRecorder = new MediaRecorder(vnStream); }
+  catch (e) { vnRecorder = new MediaRecorder(vnStream, {}); }
+  vnRecorder.ondataavailable = (e) => { if (e.data && e.data.size) vnChunks.push(e.data); };
+  vnRecorder.onstop = async () => {
+    const blob = new Blob(vnChunks, { type: vnRecorder.mimeType || 'audio/webm' });
+    if (vnStream) { vnStream.getTracks().forEach((t) => t.stop()); vnStream = null; }
+    if (vnChunks.length && blob.size > 500) {
+      await sendMedia(new File([blob], 'voice-note.webm', { type: blob.type }), 'audio', {});
+    }
+  };
+  vnRecorder.start();
+  vnStart = Date.now();
+  $('voice-rec').classList.remove('hidden');
+  $('mic-btn').textContent = '■';
+  vnTimer = setInterval(() => { $('voice-rec-time').textContent = fmtDur((Date.now() - vnStart) / 1000); }, 500);
+  playSound('tap');
+}
+function stopVoiceNote(send) {
+  if (vnTimer) { clearInterval(vnTimer); vnTimer = null; }
+  $('voice-rec').classList.add('hidden');
+  $('mic-btn').textContent = '🎙️';
+  if (vnRecorder && vnRecorder.state === 'recording') vnRecorder.stop();
+  else if (!send) { vnChunks = []; if (vnStream) { vnStream.getTracks().forEach((t) => t.stop()); vnStream = null; } }
+}
+function cancelVoiceNote() {
+  vnChunks = [];
+  stopVoiceNote(false);
+  toast('Voice note discarded');
+}
+
 /* ================= in-app camera recorder ================= */
 let camStream = null, camRecorder = null, camChunks = [], camRecording = false;
 async function openCameraRecorder() {
@@ -728,19 +1055,88 @@ function togglePicker(id) {
   if (id === 'emoji-picker') {
     el.innerHTML = EMOJIS.map((e) => `<button onclick="insertEmoji('${e}')">${e}</button>`).join('');
   } else {
-    el.innerHTML = GIFTS.map(([e, label]) => `<button class="gift-opt" onclick="sendGift('${e}')"><span>${e}</span>${label}</button>`).join('');
+    // gift button opens one sheet with Emoji + Gifts tabs (emoji stays reachable)
+    el.innerHTML = `<div style="grid-column:1/-1;display:flex;gap:6px">
+        <button class="btn-primary small" style="flex:1;margin:0" onclick="showGiftTab('emoji')">😀 Emoji</button>
+        <button class="btn-primary small" style="flex:1;margin:0" onclick="showGiftTab('gifts')">🎁 Gifts</button></div>
+      <div id="gift-tab-body" style="grid-column:1/-1;display:contents"></div>`;
+    showGiftTab('gifts');
   }
   el.classList.remove('hidden');
   playSound('open');
 }
+function showGiftTab(which) {
+  const body = $('gift-tab-body');
+  if (!body) return;
+  if (which === 'emoji') body.innerHTML = EMOJIS.map((e) => `<button onclick="insertEmoji('${e}')">${e}</button>`).join('');
+  else body.innerHTML = GIFTS.map(([e, label]) => `<button class="gift-opt" onclick="sendGift('${e}')"><span>${e}</span>${label}</button>`).join('');
+}
 function insertEmoji(e) {
+  const reactTo = $('emoji-picker').dataset.reactTo;
+  if (reactTo) { delete $('emoji-picker').dataset.reactTo; $('emoji-picker').classList.add('hidden'); reactToId(reactTo, e); return; }
   $('msg-input').value += e;
   $('msg-input').focus();
+  updateComposerButtons();
   $('emoji-picker').classList.add('hidden');
 }
+async function reactToId(id, emoji) { await reactTo(id, emoji); }
 function sendGift(emoji) {
   $('gift-picker').classList.add('hidden');
   sendMessage({ type: 'gift', gift: emoji });
+}
+
+/* ================= 3-dot menu extras ================= */
+function openBroadcastComposer() {
+  if (!contacts.length) { toast('Add a person first (search a username above), then broadcast.'); return; }
+  const card = $('modal-card');
+  card.innerHTML = `<h3>📣 Broadcast list</h3>
+    <p class="hint">Send the same message to several people — each gets it as their own private chat.</p>
+    <div style="max-height:30vh;overflow-y:auto;margin:8px 0">
+    ${contacts.map((c) => `<label class="sound-row" style="padding:4px 0"><input type="checkbox" class="bc-pick" value="${esc(c.username)}"> ${esc(c.displayName)} (@${esc(c.username)})</label>`).join('')}
+    </div>
+    <textarea id="bc-text" rows="3" placeholder="Message to broadcast…"></textarea>
+    <div class="row"><button class="btn-ghost" onclick="closeModal()">Cancel</button>
+    <button class="btn-primary" onclick="sendBroadcast()">Send to all picked</button></div>`;
+  $('modal').classList.remove('hidden');
+  playSound('open');
+}
+async function sendBroadcast() {
+  const text = $('bc-text').value.trim();
+  const picked = [...document.querySelectorAll('.bc-pick:checked')].map((x) => x.value);
+  if (!text || !picked.length) { toast('Pick at least one person and write a message.'); return; }
+  closeModal();
+  let ok = 0;
+  for (const to of picked) {
+    try { await api('/api/messages', { method: 'POST', body: JSON.stringify({ to, type: 'text', text }) }); ok++; }
+    catch (e) { /* one failed recipient must not stop the rest */ }
+  }
+  playSound('success'); toast(`✅ Broadcast sent to ${ok} of ${picked.length} people`);
+  loadChats();
+}
+function showLinkedDevices() {
+  const card = $('modal-card');
+  card.innerHTML = `<h3>🔗 Linked devices</h3>
+    <p>A4CHAND works like WhatsApp linked devices: log in with the <b>same username + password</b> on any phone or laptop and all your chats, photos and videos are there — the online database is the single source of truth.</p>
+    <p class="hint" style="margin-top:8px">This session: this browser/device.<br>To link another device, open the app there and log in with @${esc(me.username)}.</p>
+    <div class="row"><button class="btn-ghost" onclick="closeModal()">Close</button></div>`;
+  $('modal').classList.remove('hidden');
+  playSound('open');
+}
+function showStarred() {
+  const card = $('modal-card');
+  card.innerHTML = `<h3>⭐ Starred messages</h3>
+    ${starredMsgs.length ? starredMsgs.map((m) => `<div style="padding:8px 0;border-bottom:1px solid var(--line)"><b>${esc(m.from)}</b> <span class="hint">${dateStr(m.createdAt)}</span><br>${esc(m.text)}</div>`).join('') : '<p class="hint">Nothing starred yet. Long-press any message → ⋮ → Star this message.</p>'}
+    <div class="row"><button class="btn-ghost" onclick="closeModal()">Close</button></div>`;
+  $('modal').classList.remove('hidden');
+  playSound('open');
+}
+async function readAllChats() {
+  toast('✅ Marking all chats as read…');
+  for (const c of chats) {
+    try { await api('/api/messages/' + encodeURIComponent(c.chatId)); } catch (e) {}
+  }
+  await loadChats();
+  toast('✅ All chats marked as read');
 }
 
 /* ================= status (24h) ================= */
@@ -1029,6 +1425,60 @@ async function adminMessage(username) {
   } catch (err) { toast('❌ ' + err.message); }
 }
 
+/* ================= call history (v3) ================= */
+async function loadCalls() {
+  try {
+    const d = await api('/api/calls');
+    callHistory = d.calls || [];
+    const missed = callHistory.filter((c) => c.status === 'missed').length;
+    const bc = $('badge-calls');
+    if (bc) { bc.textContent = missed; bc.classList.toggle('hidden', !missed); }
+    const bm = $('badge-calls-mobile');
+    if (bm) { bm.textContent = missed; bm.classList.toggle('hidden', !missed); }
+    $('call-history').innerHTML = callHistory.length ? callHistory.map((c) => {
+      const name = displayNameOf(null, savedNameFor(c.peer)) || c.peer;
+      const icon = c.kind === 'video' ? '📹' : '📞';
+      const dir = c.direction === 'outgoing' ? '↗' : '↙';
+      const st = c.status === 'missed' ? '<span style="color:var(--red);font-weight:700">Missed call</span>'
+        : c.status === 'declined' ? 'Declined' : (c.durationSec ? fmtDur(c.durationSec) : 'Call');
+      return `<div class="list-item" onclick="callPeerByName('${esc(c.peer)}','${c.kind}')">
+        <div class="avatar" style="display:flex;align-items:center;justify-content:center;font-size:20px">${icon}</div>
+        <div class="li-body"><div class="li-name">${esc(name)}${c.peer === 'a4chand' ? tick({ verified: true }) : ''}</div>
+        <div class="li-sub">${dir} ${st}</div></div>
+        <div class="li-time">${dateStr(c.createdAt)}</div>
+      </div>`;
+    }).join('') : '<p class="hint" style="padding:10px">No calls yet. Call someone from their chat or from the people list below.</p>';
+    $('call-users').innerHTML = contacts.length ? contacts.map((c) => `
+      <div class="list-item">
+        <img src="${avatarFor(c.user)}" class="avatar">
+        <div class="li-body"><div class="li-name">${displayNameOf(c.user, c.displayName)}${tick(c.user)}</div>
+        <div class="li-sub">@${esc(c.username)}</div></div>
+        <button class="btn-ghost" onclick="callPeerByName('${esc(c.username)}','voice')">📞 Voice</button>
+        <button class="btn-ghost" onclick="callPeerByName('${esc(c.username)}','video')">📹 Video</button>
+      </div>`).join('') : '<p class="hint" style="padding:10px">No contacts yet. Search a username above (＋) to add someone.</p>';
+  } catch (e) { /* calls load after login only */ }
+}
+async function logCall() {
+  if (!callLog || callLog.logged) return;
+  callLog.logged = true;
+  const dur = callLog.status === 'completed' && callLog.connectedAt ? Math.round((Date.now() - callLog.connectedAt) / 1000) : 0;
+  try {
+    await api('/api/calls', { method: 'POST', body: JSON.stringify({
+      peer: callLog.peer, kind: callLog.kind, direction: callLog.direction,
+      status: callLog.status, durationSec: dur,
+    }) });
+  } catch (e) {}
+  callLog = null;
+  loadCalls();
+}
+async function callPeerByName(username, kind) {
+  try {
+    const { user } = await api('/api/users/' + encodeURIComponent(username));
+    openChat({ kind: 'dm', chatId: chatIdFor(me.username, username), peer: username, user });
+    startCall(kind || 'voice');
+  } catch (err) { toast('❌ ' + err.message); }
+}
+
 /* ================= calls (WebRTC, Socket.IO signalling) ================= */
 /* v2 fix — the v1 bug: the caller sent the SDP offer inside startCall, BEFORE
    the callee had accepted and created a PeerConnection, so the offer was
@@ -1075,6 +1525,7 @@ function startRingTone() {
 function stopRingTone() { if (ringInt) { clearInterval(ringInt); ringInt = null; } }
 function startCallTimer() {
   if (callTimerInt) return;
+  if (callLog) callLog.connectedAt = Date.now();
   callStartAt = Date.now();
   callTimerInt = setInterval(() => {
     const sec = Math.floor((Date.now() - callStartAt) / 1000);
@@ -1086,6 +1537,7 @@ async function startCall(kind) {
   if (!activeChat || activeChat.kind !== 'dm') { toast('Voice/video calls are 1:1 — open a person\'s chat first.'); return; }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast('❌ Calls need HTTPS + a browser with camera/mic support.'); return; }
   callPeer = activeChat.peer; callKind = kind;
+  callLog = { peer: callPeer, kind, direction: 'outgoing', status: 'completed', connectedAt: null, logged: false };
   $('call-overlay').classList.remove('hidden');
   $('call-peer').textContent = 'Calling ' + (activeChat.user ? activeChat.user.displayName : callPeer) + '… (' + kind + ')';
   $('call-status').textContent = '📞 Calling…';
@@ -1098,6 +1550,7 @@ async function startCall(kind) {
 }
 function onIncomingCall(from, kind) {
   incomingFrom = from; incomingKind = kind;
+  callLog = { peer: from, kind, direction: 'incoming', status: 'missed', connectedAt: null, logged: false };
   $('incoming-text').textContent = '📞 Incoming ' + kind + ' call from ' + from;
   $('incoming-call').classList.remove('hidden');
   startRingTone();
@@ -1115,6 +1568,7 @@ async function acceptCall() {
   pc = makePC();
   localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
   socket.emit('call:accept', { to: callPeer });
+  if (callLog) callLog.status = 'completed';
   $('call-overlay').classList.remove('hidden');
   $('call-peer').textContent = 'In ' + callKind + ' call with ' + callPeer;
   $('call-status').textContent = '✅ Connected — waiting for audio…';
@@ -1130,6 +1584,7 @@ function setupLocalPreview() {
 }
 function declineCall() {
   $('incoming-call').classList.add('hidden');
+  if (callLog) { callLog.status = 'declined'; logCall(); }
   stopRingTone();
   if (incomingFrom) socket.emit('call:decline', { to: incomingFrom });
   incomingFrom = null;
@@ -1194,6 +1649,8 @@ function endCall() {
   endCallCleanup();
 }
 function endCallCleanup() {
+  if (callLog && callLog.connectedAt) callLog.status = 'completed';
+  logCall();
   stopRingTone(); stopCallTimer();
   if (pc) { pc.close(); pc = null; }
   if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }

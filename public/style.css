@@ -209,3 +209,52 @@ body.dark .main { background: #0b1b26; }
 @media (min-width: 761px) {
   .main { display: flex; }
 }
+
+/* ---- v3: screenshot-matched layout ---- */
+.filter-chips { display: flex; gap: 6px; padding: 2px 0 10px; flex-wrap: wrap; }
+.chip { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 16px; padding: 6px 13px; font-size: 13px; font-weight: 700; }
+.chip.active { background: var(--teal); color: #fff; border-color: var(--teal); }
+.chip-plus { border-radius: 50%; width: 30px; height: 30px; padding: 0; font-size: 17px; line-height: 1; }
+.fab { position: absolute; right: 16px; bottom: 84px; width: 56px; height: 56px; border-radius: 16px; border: none; background: var(--teal); color: #fff; font-size: 28px; font-weight: 900; box-shadow: 0 6px 18px rgba(13,148,136,.45); z-index: 5; }
+#panel-chats { position: relative; }
+.bottom-nav { display: none; }
+.date-pill { align-self: center; background: var(--panel); border: 1px solid var(--line); color: var(--muted); font-size: 12px; font-weight: 700; padding: 5px 12px; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.08); margin: 4px 0; }
+.quote { border-left: 3px solid var(--teal); background: rgba(13,148,136,.12); border-radius: 6px; padding: 5px 8px; margin-bottom: 5px; font-size: 12px; }
+.msg.me .quote { background: rgba(255,255,255,.18); border-left-color: #ccfbf1; }
+.quote-from { font-weight: 800; color: var(--teal-dark); }
+.msg.me .quote-from { color: #ccfbf1; }
+.quote-text { opacity: .9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.reply-preview { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: var(--panel); border-top: 1px solid var(--line); }
+.reply-preview .quote { flex: 1; margin: 0; }
+.reactions { display: flex; gap: 4px; margin-top: 5px; flex-wrap: wrap; }
+.react-chip { background: rgba(255,255,255,.22); border: 1px solid rgba(255,255,255,.35); border-radius: 12px; padding: 1px 7px; font-size: 12px; cursor: pointer; }
+.msg.them .react-chip { background: var(--teal-soft); border-color: var(--line); }
+.edited-tag { font-size: 10px; opacity: .75; font-style: italic; }
+.msg.selected { outline: 3px solid rgba(13,148,136,.55); background: rgba(13,148,136,.28) !important; }
+.select-bar { background: var(--navy); color: #fff; }
+.select-bar .icon-btn { color: #fff; }
+.sel-count { font-size: 17px; font-weight: 800; }
+.react-bar { display: flex; gap: 4px; justify-content: center; padding: 8px; background: var(--panel); border-top: 1px solid var(--line); overflow-x: auto; }
+.react-bar button { font-size: 26px; background: none; border: none; padding: 4px 6px; border-radius: 10px; }
+.react-bar button:hover { background: var(--teal-light); }
+.react-bar .react-plus { background: var(--teal-soft); color: var(--teal-dark); font-size: 20px; width: 40px; }
+.voice-rec { display: flex; gap: 10px; align-items: center; padding: 10px 12px; background: #fef3c7; color: #92400e; font-size: 13px; font-weight: 700; border-top: 1px solid var(--line); }
+.composer .gift-btn { font-size: 24px; padding: 6px 4px; }
+.mic-btn { border-radius: 50%; width: 42px; height: 42px; padding: 0; font-size: 18px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; background: var(--teal); }
+.chat-audio { max-width: 240px; height: 36px; display: block; }
+.chat-title { cursor: pointer; }
+
+@media (max-width: 760px) {
+  .tabs { display: none; }
+  .sidebar { padding-bottom: 64px; }
+  .bottom-nav { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 45; background: var(--navy); padding-bottom: max(4px, env(safe-area-inset-bottom)); box-shadow: 0 -2px 12px rgba(0,0,0,.25); }
+  .bn-item { flex: 1; background: none; border: none; color: rgba(255,255,255,.65); display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 0 6px; font-size: 11px; font-weight: 700; position: relative; }
+  .bn-item.active { color: #fff; }
+  .bn-item.active .bn-icon { background: rgba(13,148,136,.5); border-radius: 14px; padding: 2px 14px; }
+  .bn-icon { font-size: 21px; line-height: 1.2; }
+  .bn-badge { position: absolute; top: 4px; right: calc(50% - 26px); }
+  body.chat-open .bottom-nav { display: none; }
+  body.chat-open .sidebar { padding-bottom: 0; }
+  .fab { bottom: 84px; }
+  .composer .once-toggle { display: none; }
+}
